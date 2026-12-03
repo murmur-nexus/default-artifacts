@@ -132,7 +132,13 @@ jobs:
           if latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2> latest.err); then
             echo "previous latest release: $latest"
             if gh release download "$latest" --repo "$GITHUB_REPOSITORY" --pattern artifacts-index.json --dir previous 2> download.err; then
-              echo "MERGE=previous/artifacts-index.json" >> "$GITHUB_ENV"
+              if jq -e 'has("schema_version")' previous/artifacts-index.json > /dev/null; then
+                # An index in the earlier format, which `mur index --merge` refuses.
+                echo "::warning::the index on $latest is in the earlier schema_version format, so this release's index lists only this version"
+                echo "MERGE=" >> "$GITHUB_ENV"
+              else
+                echo "MERGE=previous/artifacts-index.json" >> "$GITHUB_ENV"
+              fi
             elif grep -q 'no assets match' download.err; then
               # A latest release made without this workflow: start the index here.
               echo "::warning::the latest release $latest carries no artifacts-index.json, so this release's index lists only this version"

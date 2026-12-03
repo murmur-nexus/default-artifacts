@@ -65,7 +65,7 @@ murmur_not_found() {
 #                                  where the main checkout is the parent of
 #                                  `git rev-parse --git-common-dir`. A plain checkout
 #                                  and each of its worktrees share that answer, and so
-#                                  does CI's $GITHUB_WORKSPACE/{default-artifacts,murmur}.
+#                                  does CI's $GITHUB_WORKSPACE/{murmur-artifacts,murmur}.
 # Exits 2 when there is no path to try. Does not check that the directory exists.
 #
 #   locate_murmur_root <a directory inside this repository's checkout>

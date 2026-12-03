@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build one default-artifacts artifact and install it into a capsule, packed exactly as
+# Build one murmur-artifacts artifact and install it into a capsule, packed exactly as
 # a release packs it.
 #
 # The artifact's directory and kind come from scripts/list-artifacts.sh. A wasm

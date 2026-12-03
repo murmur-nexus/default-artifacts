@@ -10,7 +10,7 @@ each skill's release history.
 
 ## Installing them
 
-**Into another agent.** `npx skills add murmur-nexus/default-artifacts` installs the skills into
+**Into another agent.** `npx skills add murmur-nexus/murmur-artifacts` installs the skills into
 Claude Code, Cursor or any other agent that reads the standard. `npx skills` reads the repository's
 default branch, so it installs what `main` holds.
 
@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.18.0"
+    version: "0.19.0"
     runtime: skill
 ```
 
@@ -89,7 +89,7 @@ new.
 | Every skill is a tool that returns its `skill.md` when called by name; the one named in `inference.system_prompt_artifact` is bound as the system prompt instead | §2, §7 |
 | `inference.system_prompt_artifact`, and that at most one of `system_prompt`, `system_prompt_file` and `system_prompt_artifact` may be set (`E-MAN-003`) | §7 |
 | The `task_io.read: true` hook grant, a host import (`murmur:task-io/read`) rather than a directory | §4.3a |
-| A catalog row for each of the 29 default artifacts, with what its entry needs | §10 |
+| A catalog row for each of the 29 artifacts Murmur publishes, with what its entry needs | §10 |
 | Pins that each equal the pinned artifact's current version | §3, §7, §8, §10 |
 
 0.5.0 also teaches:

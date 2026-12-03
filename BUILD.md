@@ -1,6 +1,6 @@
 # Build and Release Guide
 
-This repository holds Murmur's default artifacts — inference drivers, hooks, tools and skills —
+This repository holds the artifacts Murmur publishes in the `murmur` scope — inference drivers, hooks, tools and skills —
 and publishes them as GitHub release assets. For the general flow of publishing an artifact
 source, see murmur's [Publish your own artifact source](https://docs.murmur.nexus/how-to/publish-artifact-source/);
 this page covers what is particular to this repository.
@@ -19,7 +19,7 @@ component, currently rusqlite's bundled SQLite in `tool-test-report`, `tool-code
 `tool-code-graph`, tree-sitter with its Rust and Python grammars in `tool-code-graph`, and
 QuickJS (through `rquickjs`) in `tool-repl-js`; `.cargo/config.toml` points `CC_wasm32_wasip2` and `AR_wasm32_wasip2` at the `.wasi-sdk` link the
 script makes in the repository root. The script installs it once into
-`${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-default-artifacts}`, shared by every
+`${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-murmur-artifacts}`, shared by every
 checkout and worktree; set `WASI_SDK_CACHE` to put that ~630 MB elsewhere.
 
 Build `mur` from a murmur checkout, from inside it so this repository's toolchain file is not
@@ -52,7 +52,7 @@ exactly so, `name` equal to the folder's name, a `description` of at most 1024 c
 semver `metadata.version`, no `murmur.yaml`, no symlink, and every other file named in the body.
 `list-artifacts.sh` and `package-artifact.sh` run the same checks, and
 `./scripts/test-check-skill-folders.sh` tests them. Because the folders follow the standard,
-`npx skills add murmur-nexus/default-artifacts` installs them into any agent that reads it;
+`npx skills add murmur-nexus/murmur-artifacts` installs them into any agent that reads it;
 `npx skills` reads the default branch. [skills/README.md](./skills/README.md) holds each skill's
 release history, outside every skill folder, so neither `npx skills` nor `mur build` packs it.
 
@@ -196,7 +196,9 @@ The driver's README lists each provider error it marks under `## Transient failu
    wasm artifacts, validates them, packs every version the latest release's index does not
    already list with
    `./scripts/package-release.sh --previous`, and writes `artifacts-index.json` with
-   `./scripts/index-release.sh`, merged with the latest release's index. A version an earlier
+   `./scripts/index-release.sh`, merged with the latest release's index, a schema 1 index. An
+   index on the latest release in the earlier `schema_version` format is first rewritten as schema
+   1 from the assets it lists, by `./scripts/convert-index.sh`. A version an earlier
    release published stays on that release with its entry carried forward: repacked by a newer
    `mur`, its zip would record a different WIT level in `murmur-build.json` and change bytes.
    `attest` signs the packed zips (see [Attestation](#attestation)). `publish` then runs
@@ -234,9 +236,11 @@ next resolve on the pin, and no fix exists after the tag. So every change to wha
 moves its version, in the same commit.
 
 **The bytes gate** enforces that at release time. Every `name@version` in both the previous index
-and the new one must carry identical assets — each file and its sha256. A mismatch deletes the new
-index, names the artifact, the file and both hashes, and fails the release before upload; bump that
-artifact's version. `mur build` dates every zip entry 1980-01-01, so a rebuild of unchanged inputs
+and the new one must carry the identical sha256. A mismatch deletes the new index, names the
+artifact, the file and both hashes, and fails the release before upload; bump that artifact's
+version. **The fit gate** then holds the newest version of every artifact the release adds to the
+WIT level of the `mur` that indexed it, as `mur search` reports it, and fails the release the same
+way for one that fits no level. `mur build` dates every zip entry 1980-01-01, so a rebuild of unchanged inputs
 packs identical bytes, and a re-run over one commit writes the same index.
 
 `check-version-drift.sh` predicts the gate from the sources:
@@ -264,7 +268,7 @@ built it.
 | Attested | Each `<name>-<version>.mur.zip` the release packs. The index is not attested |
 | Where the bundle lives | The release asset `<name>-<version>.mur.zip.sigstore.json`, beside its zip |
 | Format | A Sigstore bundle written by `actions/attest-build-provenance`. One statement names every zip of the release as a subject, and the same bundle is uploaded under each zip's name |
-| Identity pinned | `https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml`, the workflow that ran. `mur install` records it as `signer` in `murmur.lock` |
+| Identity pinned | `https://github.com/murmur-nexus/murmur-artifacts/.github/workflows/build.yml`, the workflow that ran. `mur install` records it as `signer` in `murmur.lock` |
 
 Only the `attest` job holds `id-token: write` and `attestations: write`. It runs after the zips and
 the index are final and runs no code from this repository, so the bundles cannot change the bytes

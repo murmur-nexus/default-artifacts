@@ -20,8 +20,9 @@
 #
 # Usage:   scripts/package-release.sh <out-dir> [--previous <index.json>]
 #          <out-dir> must be absent or empty.
-#          --previous  the latest published release's artifacts-index.json, the same
-#                      file index-release.sh is given. Omitted, every row is packed.
+#          --previous  the latest published release's artifacts-index.json, schema 1,
+#                      the same file index-release.sh is given. Omitted, every row is
+#                      packed.
 # Output:  one line per zip written, one per version skipped, then the counts.
 #          Requires `jq` with --previous.
 # Exit:    0 — every artifact not already published packed
@@ -66,8 +67,14 @@ if [ -n "$PREVIOUS" ]; then
         exit 1
     fi
     command -v jq > /dev/null || { echo "error: jq is required with --previous" >&2; exit 1; }
-    published="$(jq -r '.artifacts[] | .name as $n | .versions[] | [$n, .version, .release] | @tsv' "$PREVIOUS")" || {
-        echo "error: --previous $PREVIOUS is not an artifact index" >&2
+    # A schema 1 index holds an artifact's newest version inline and every older one
+    # under previous_versions.
+    published="$(jq -r '
+        if .schema != 1 then error("not a schema 1 index") else . end
+        | .artifacts[] | .name as $n
+        | ([{ version, release }] + .previous_versions)[] | [$n, .version, .release] | @tsv
+    ' "$PREVIOUS")" || {
+        echo "error: --previous $PREVIOUS is not a schema 1 artifact index; rewrite it with scripts/convert-index.sh" >&2
         exit 1
     }
 fi

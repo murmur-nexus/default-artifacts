@@ -281,7 +281,7 @@ def check_front_block(fields, folder_name):
             errors.append(f"name '{name}' differs from the folder name '{folder_name}'; set 'name: {folder_name}' or rename the folder")
         if name.startswith("murmur-"):
             errors.append(
-                f"name '{name}' starts with 'murmur-'; drop the prefix — a default artifact installs as 'murmur/{name[len('murmur-'):]}'"
+                f"name '{name}' starts with 'murmur-'; drop the prefix — an artifact from this repository installs as 'murmur/{name[len('murmur-'):]}'"
             )
         if bad:
             name = None

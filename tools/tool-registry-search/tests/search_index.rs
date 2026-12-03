@@ -41,9 +41,10 @@ use bindings::exports::murmur::tool::run::{Status, ToolInput};
 use bindings::Tool;
 
 const FIXTURE: &str = "tests/fixtures/artifacts-index.json";
-const SCHEMA_1_FIXTURE: &str = "tests/fixtures/artifacts-index-schema1.json";
-const NATIVE_RESULTS: &str = "tests/fixtures/native-0.5.0-results.json";
-const SCHEMA_1_HINT: &str = "`mur index <dir> --repo <owner>/<repo> --release <tag>`";
+/// Indexes in the earlier format: `schema_version` 2, and the string `"1"` of tag v0.24.0.
+const SCHEMA_VERSION_2_FIXTURE: &str = "tests/fixtures/artifacts-index-schema-version-2.json";
+const SCHEMA_VERSION_1_FIXTURE: &str = "tests/fixtures/artifacts-index-schema-version-1.json";
+const REGENERATE_HINT: &str = "`mur index <dir> --repo <owner>/<repo> --release <tag>`";
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Keys that would make the tool a judge of fit or a source of install material.
@@ -260,14 +261,14 @@ fn assert_no_forbidden_keys(value: &Value) {
 fn the_acceptance_result(out: &Seen) {
     let data = passed(out);
     assert_eq!(out.summary, "1 result(s)");
-    assert_eq!(data["scope"], "murmur");
+    assert!(data.get("scope").is_none(), "{out}");
     assert_eq!(data["count"], 1);
     assert_eq!(data["results"][0]["name"], "murmur/tool-editor");
     assert_eq!(
         data["results"][0]["versions"],
         json!([
-            {"version": "0.7.0", "release": "v0.26.0", "built_at_level": 1, "platforms": ["any"]},
-            {"version": "0.6.0", "release": "v0.25.0", "built_at_level": 1, "platforms": ["any"]},
+            {"version": "0.12.0", "release": "v0.32.0"},
+            {"version": "0.11.0", "release": "v0.31.0"},
         ])
     );
     assert_no_forbidden_keys(data);
@@ -327,26 +328,16 @@ fn acceptance_tool_editor_lists_every_version_newest_first() {
     }
 }
 
-// ── 2. platforms ─────────────────────────────────────────────────────────────
+// ── 2. one version ───────────────────────────────────────────────────────────
 
 #[test]
-fn native_tool_lists_each_payload_platform() {
-    let data = search_fixture("tool-git");
-    assert_eq!(data["results"][0]["name"], "murmur/tool-git");
-    assert_eq!(
-        data["results"][0]["versions"],
-        json!([{"version": "0.2.0", "release": "v0.25.0", "built_at_level": 1,
-                "platforms": ["darwin-aarch64", "linux-x86_64"]}])
-    );
-}
-
-#[test]
-fn skill_payload_is_platform_independent() {
+fn an_artifact_with_one_version_lists_it_alone() {
     let data = search_fixture("skill-create-manifest");
     assert_eq!(data["results"][0]["name"], "murmur/skill-create-manifest");
+    assert_eq!(data["results"][0]["runtime"], "skill");
     assert_eq!(
-        data["results"][0]["versions"][0]["platforms"],
-        json!(["any"])
+        data["results"][0]["versions"],
+        json!([{"version": "0.18.0", "release": "v0.42.0"}])
     );
 }
 
@@ -383,11 +374,14 @@ fn description_only_match_is_returned() {
 #[test]
 fn tag_only_match_is_returned() {
     let dir = TempDir::new().unwrap();
-    let index = json!({"schema_version": 2, "scope": "acme", "artifacts": [
-        {"name": "tool-a", "runtime": "tool", "description": "Does a.", "tags": ["zebra"],
-         "versions": [{"version": "0.1.0", "release": "v1", "interfaces": [],
-                       "assets": [{"file": "tool-a-0.1.0.mur.zip", "sha256": "00"}]}]},
-        {"name": "tool-b", "runtime": "tool", "tags": [], "versions": []},
+    let entry = |name: &str, description: &str, tags: Value| {
+        json!({"scope": "acme", "name": name, "kind": "tool", "description": description,
+               "tags": tags, "version": "0.1.0", "release": "v1", "sha256": "00",
+               "exports": [], "imports": [], "previous_versions": []})
+    };
+    let index = json!({"schema": 1, "artifacts": [
+        entry("tool-a", "Does a.", json!(["zebra"])),
+        entry("tool-b", "", json!([])),
     ]});
     fs::write(dir.path().join("artifacts-index.json"), index.to_string()).unwrap();
     let out = tool_in(
@@ -396,10 +390,6 @@ fn tag_only_match_is_returned() {
     );
     let data = passed(&out);
     assert_eq!(result_names(data), ["acme/tool-a"], "{out}");
-    assert_eq!(
-        data["results"][0]["versions"][0]["built_at_level"],
-        Value::Null
-    );
 }
 
 #[test]
@@ -412,12 +402,14 @@ fn no_match_is_passed_with_zero_results() {
 // ── 4. schema refusals ───────────────────────────────────────────────────────
 
 #[test]
-fn schema_1_index_is_refused_with_the_regeneration_command() {
-    let out = tool(json!({ "query": "git", "index": SCHEMA_1_FIXTURE }));
-    assert_error(
-        &out,
-        &[SCHEMA_1_FIXTURE, "schema 1", "schema 2", SCHEMA_1_HINT],
-    );
+fn an_earlier_format_index_is_refused_with_the_regeneration_command() {
+    for (fixture, version) in [
+        (SCHEMA_VERSION_2_FIXTURE, "schema_version 2"),
+        (SCHEMA_VERSION_1_FIXTURE, r#"schema_version "1""#),
+    ] {
+        let out = tool(json!({ "query": "git", "index": fixture }));
+        assert_error(&out, &[fixture, version, "schema 1", REGENERATE_HINT]);
+    }
 }
 
 /// Writes the fixture's text with `from` replaced by `to` into `dir` as `artifacts-index.json`;
@@ -434,37 +426,19 @@ fn edited_fixture(dir: &TempDir, fixture: &str, from: &str, to: &str) -> &'stati
 }
 
 #[test]
-fn integer_schema_1_index_is_refused_the_same_way() {
+fn another_schema_is_refused_naming_schema_1() {
     let dir = TempDir::new().unwrap();
-    let path = edited_fixture(
-        &dir,
-        SCHEMA_1_FIXTURE,
-        r#""schema_version": "1""#,
-        r#""schema_version": 1"#,
-    );
+    let path = edited_fixture(&dir, FIXTURE, r#""schema": 1"#, r#""schema": 3"#);
     let out = tool_in(dir.path(), json!({ "query": "git", "index": path }));
-    assert_error(&out, &[path, "schema 1", "schema 2", SCHEMA_1_HINT]);
+    assert_error(&out, &["schema 3", "schema 1"]);
 }
 
 #[test]
-fn other_schema_version_is_refused_naming_schema_2() {
+fn a_missing_schema_is_refused() {
     let dir = TempDir::new().unwrap();
-    let path = edited_fixture(
-        &dir,
-        FIXTURE,
-        r#""schema_version": 2"#,
-        r#""schema_version": 3"#,
-    );
+    let path = edited_fixture(&dir, FIXTURE, r#""schema": 1,"#, "");
     let out = tool_in(dir.path(), json!({ "query": "git", "index": path }));
-    assert_error(&out, &["schema_version 3", "schema 2"]);
-}
-
-#[test]
-fn missing_schema_version_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let path = edited_fixture(&dir, FIXTURE, r#""schema_version": 2,"#, "");
-    let out = tool_in(dir.path(), json!({ "query": "git", "index": path }));
-    assert_error(&out, &["no schema_version", "schema 2"]);
+    assert_error(&out, &["no schema", "schema 1"]);
 }
 
 // ── 5. malformed ─────────────────────────────────────────────────────────────
@@ -476,9 +450,9 @@ fn malformed_indexes_are_parse_errors_naming_the_source() {
         ("not-json.json", "this is not json".to_string()),
         ("array.json", "[]".to_string()),
         (
-            "no-versions.json",
-            json!({"schema_version": 2, "scope": "murmur",
-                   "artifacts": [{"name": "tool-x", "runtime": "tool", "tags": []}]})
+            "no-version.json",
+            json!({"schema": 1,
+                   "artifacts": [{"scope": "murmur", "name": "tool-x", "kind": "tool", "tags": []}]})
             .to_string(),
         ),
     ];
@@ -486,8 +460,8 @@ fn malformed_indexes_are_parse_errors_naming_the_source() {
         fs::write(dir.path().join(file), text).unwrap();
         let out = tool_in(dir.path(), json!({ "query": "x", "index": file }));
         assert_error(&out, &["failed to parse the artifact index from", file]);
-        if file == "no-versions.json" {
-            assert!(out.summary.contains("versions"), "{out}");
+        if file == "no-version.json" {
+            assert!(out.summary.contains("version"), "{out}");
         }
     }
 }
@@ -738,55 +712,23 @@ fn https_index_starts_a_tls_handshake() {
 
 // ── 10. the native 0.5.0 build's answers ─────────────────────────────────────
 
-/// `summary` with a trailing ` (os error N)` cut: WASI numbers errno differently from the host
-/// the native build ran on.
-fn without_os_error(summary: &str) -> &str {
-    match summary.rfind(" (os error ") {
-        Some(at) if summary.ends_with(')') => &summary[..at],
-        _ => summary,
-    }
-}
-
-#[test]
-fn native_0_5_0_results() {
-    let recorded: Vec<Value> =
-        serde_json::from_str(&fs::read_to_string(crate_dir().join(NATIVE_RESULTS)).unwrap())
-            .unwrap();
-    assert_eq!(recorded.len(), 14, "the recorded case list");
-    for case in &recorded {
-        let out = tool(case["input"].clone());
-        let what = &case["input"];
-        assert_eq!(out.status, case["status"], "status for {what}");
-        let want = case["summary"].as_str().unwrap();
-        if what["index"] == "no/such/artifacts-index.json" {
-            assert_eq!(
-                without_os_error(&out.summary),
-                without_os_error(want),
-                "summary for {what}"
-            );
-        } else {
-            assert_eq!(out.summary, want, "summary for {what}");
-        }
-        let want_data = match &case["data"] {
-            Value::Null => None,
-            data => Some(data.clone()),
-        };
-        assert_eq!(out.data, want_data, "data for {what}");
-    }
-}
-
 // ── 11. real HTTPS ───────────────────────────────────────────────────────────
 
 const V0_24_0_RAW_URL: &str =
-    "https://raw.githubusercontent.com/murmur-nexus/default-artifacts/v0.24.0/artifacts-index.json";
+    "https://raw.githubusercontent.com/murmur-nexus/murmur-artifacts/v0.24.0/artifacts-index.json";
 
 #[test]
 #[ignore = "needs network: fetches from github.com"]
-fn https_schema_1_index_on_github_is_read_and_refused() {
+fn https_earlier_format_index_on_github_is_read_and_refused() {
     let out = tool(json!({ "query": "git", "index": V0_24_0_RAW_URL }));
     assert_error(
         &out,
-        &[V0_24_0_RAW_URL, "schema 1", "schema 2", SCHEMA_1_HINT],
+        &[
+            V0_24_0_RAW_URL,
+            "schema_version",
+            "schema 1",
+            REGENERATE_HINT,
+        ],
     );
 }
 
@@ -795,10 +737,13 @@ fn https_schema_1_index_on_github_is_read_and_refused() {
 fn https_default_index_is_fetched() {
     let out = tool(json!({ "query": "git" }));
     let data = passed(&out);
-    assert_eq!(data["scope"], "murmur", "{out}");
+    assert!(
+        result_names(data).iter().all(|n| n.starts_with("murmur/")),
+        "{out}"
+    );
     assert_eq!(
         data["index"],
-        "https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json"
+        "https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/artifacts-index.json"
     );
     assert_no_forbidden_keys(data);
 }

@@ -14,7 +14,7 @@
 #
 # The install lives in a cache shared by every checkout and worktree:
 #
-#   ${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-default-artifacts}/wasi-sdk-<version>-<arch>-<os>
+#   ${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-murmur-artifacts}/wasi-sdk-<version>-<arch>-<os>
 #
 # It counts as installed when bin/clang and bin/llvm-ar exist and the first line of its
 # VERSION file starts with the pinned version, so a second run downloads nothing. A fresh
@@ -81,7 +81,7 @@ if [ -z "$EXPECTED" ]; then
     exit 1
 fi
 
-CACHE="${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-default-artifacts}"
+CACHE="${WASI_SDK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/murmur-murmur-artifacts}"
 BASENAME="wasi-sdk-$VERSION-$ARCH-$OS"
 INSTALL="$CACHE/$BASENAME"
 

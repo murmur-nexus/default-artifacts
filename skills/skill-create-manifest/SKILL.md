@@ -1,8 +1,8 @@
 ---
 name: skill-create-manifest
-description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of Murmur's default artifacts with what each entry needs. Use when creating or editing a murmur.yaml, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
+description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of the artifacts Murmur publishes with what each entry needs. Use when creating or editing a murmur.yaml, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.18.0"
+  version: "0.19.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -146,7 +146,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.18.0"
+    version: "0.19.0"
     runtime: skill
 ```
 
@@ -154,7 +154,7 @@ artifacts:
 
 | Scope | Artifacts | Example |
 |---|---|---|
-| `murmur` | Murmur's default artifacts (§10), published by `murmur-nexus/default-artifacts` | `murmur/tool-read` |
+| `murmur` | The artifacts Murmur publishes (§10), from `murmur-nexus/murmur-artifacts` | `murmur/tool-read` |
 | `local` | An artifact installed from a `.mur.zip` file (`mur install ./x.mur.zip`) or by `mur publish` | `local/my-tool` |
 
 A bare name such as `tool-read` is refused with `E-MAN-003`, with a hint naming the scoped
@@ -243,7 +243,7 @@ does not reach it. Grant each hook what it needs under `capabilities:` on **that
 `artifacts:` entry**. A `capabilities:` key inside a hook artifact's bundled `murmur.yaml` is
 ignored.
 
-| Grant | For | Default artifacts |
+| Grant | For | Murmur artifacts |
 |---|---|---|
 | `filesystem.records: true` | A hook that writes a score or log. Its current directory becomes the session records directory's `hooks/`, read-write. | `murmur/hook-eval`, `murmur/hook-debug`, `murmur/hook-regression-verifier` |
 | `filesystem.scope` | A hook that reads project files. The named workdir directory becomes its current directory. | `murmur/hook-diff-summary` |
@@ -691,7 +691,7 @@ whose defaults are acceptable — fewer declared capabilities is always safer.
 
 ---
 
-## 10. Default Artifact Catalog
+## 10. Murmur Artifact Catalog
 
 Use this table when selecting artifacts by name. Each installs as `murmur/<name>`, which is the
 name its `artifacts:` entry uses. For live discovery, use `mur search <keyword>`.
@@ -722,7 +722,7 @@ name its `artifacts:` entry uses. For live discovery, use `mur search <keyword>`
 | `murmur/tool-git` | tool | WASM component. Structured git interface: status, add, diff, commit, branch, checkout, fetch, pull, push, clone, worktree, and more. Runs each git command through `murmur:process`, so it needs a `mur` at WIT level 4 or higher, and on-shell hooks and `filesystem.read_only` judge every git command it runs. Needs `git` in `capabilities.shell.allow`; `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory. Prefer over granting `bash` for git work. |
 | `murmur/tool-github` | tool | Pushes a local commit range to one pinned GitHub repo so the remote branch lands on the identical SHA (a `git clone --depth 1` works), fetches a branch back, and opens, inspects, lists and merges pull requests. Needs `gateway: {endpoint: https://api.github.com, api_key: ${GITHUB_TOKEN}}` on its entry and a `config:` block with `config_version: 1` and `repo: owner/name`; the runtime attaches the token, and without the gateway every call returns `gateway_missing`. Merging needs `allow_merge: true` and `merge_methods` in `config:`. |
 | `murmur/tool-read` | tool | Reads a file: `path`, optional `start_line`/`end_line`; at most 2000 lines and 100 KB, with a `truncated` note naming the `start_line` that continues it. Shows a PNG, JPEG, GIF or WebP file to the model as an image. Declares that it writes nothing, so it reads under `filesystem.read_only`. |
-| `murmur/tool-registry-search` | tool | WASM component. Searches a Murmur artifact index for artifacts matching a keyword; each result is a full `<scope>/<name>` with every published version, newest first. It fetches the index over `wasi:http`, so every request and redirect is checked against `capabilities.network.allow`: the default index, on the latest default-artifacts release, needs `https://github.com` and `https://release-assets.githubusercontent.com` there, and a `capabilities.network.allow` on its entry narrows it further. An absolute `index` path opens only inside a host folder the session opened. |
+| `murmur/tool-registry-search` | tool | WASM component. Searches a Murmur artifact index for artifacts matching a keyword; each result is a full `<scope>/<name>` with every published version, newest first. It fetches the index over `wasi:http`, so every request and redirect is checked against `capabilities.network.allow`: the default index, on the latest murmur-artifacts release, needs `https://github.com` and `https://release-assets.githubusercontent.com` there, and a `capabilities.network.allow` on its entry narrows it further. An absolute `index` path opens only inside a host folder the session opened. |
 | `murmur/tool-report` | tool | States the session's own conclusion in `state/reports/<session_id>.json` (host: `~/.murmur/state/<store>/reports/<session_id>.json`, `<session_id>` = `MURMUR_SESSION_ID` verbatim; at most 64 files kept, never the caller's own or one written in the last 7 days): `progress` notes, then one terminal `report` whose outcome is `success`, `rejected`, `blocked` or `failed`. Needs `capabilities.state: {}` on its entry; an optional `config:` block closes the deliverable kinds and note stages. |
 | `murmur/tool-request-input` | tool | HITL pause gate. Emits an `input-required` signal; the capsule waits for a human reply before continuing. Use with `lifecycle.input_timeout_secs` to avoid indefinite waits. |
 | `murmur/tool-tavily` | tool | Web search through Tavily, returning bounded plain text: a header, an optional answer, then numbered results with title, URL and snippet. Needs `gateway: {endpoint: https://api.tavily.com, api_key: ${TAVILY_API_KEY}}` on its entry; the runtime attaches the key, and without the gateway every call returns `gateway_missing`. |

@@ -5,8 +5,6 @@
 //! component. The object it returns is the one the native 0.5.0 binary printed, `error_kind` and
 //! the top-level mirror of `data` included; [`crate::call`] keeps what the runtime keeps.
 
-use std::collections::BTreeSet;
-
 use murmur_file_tools::HostRoot;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,15 +12,15 @@ use serde_json::{json, Value};
 use crate::fetch::{fetch, Http};
 use crate::paths::open_path;
 
-/// The index the latest default-artifacts release publishes beside its zips.
+/// The index the latest murmur-artifacts release publishes beside its zips.
 pub const DEFAULT_INDEX_URL: &str =
-    "https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json";
+    "https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/artifacts-index.json";
 
 /// The largest response body read as an index. A real index is a few hundred KiB at most.
 pub const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The `schema_version` this tool reads, as `mur index` writes it.
-pub const INDEX_SCHEMA_VERSION: u64 = 2;
+/// The `schema` this tool reads, as `mur index` writes it.
+pub const INDEX_SCHEMA: u64 = 1;
 
 pub(crate) mod err {
     pub const FETCH_ERROR: &str = "fetch_error";
@@ -31,40 +29,38 @@ pub(crate) mod err {
     pub const IO_ERROR: &str = "io_error";
 }
 
-// ── Schema 2 index types ──────────────────────────────────────────────────────
+// ── Schema 1 index types ──────────────────────────────────────────────────────
 //
-// Only the fields the results show are declared; serde ignores the rest
-// (`interfaces`, each asset's `file` and `sha256`).
+// Only the fields the results show are declared; serde ignores the rest (`sha256`, `exports`,
+// `imports`, and the fields MAP adds to its listing, such as `owner_id` and `file_url`).
 
 #[derive(Debug, Deserialize)]
 struct Index {
-    scope: String,
     artifacts: Vec<IndexedArtifact>,
 }
 
+/// One artifact: its newest version inline, every older one under `previous_versions`.
 #[derive(Debug, Deserialize)]
 struct IndexedArtifact {
+    scope: String,
     name: String,
-    runtime: String,
-    description: Option<String>,
+    kind: String,
+    /// Empty when the artifact packs no description.
+    #[serde(default)]
+    description: String,
     #[serde(default)]
     tags: Vec<String>,
+    version: String,
+    release: String,
     /// Newest first, as `mur index` writes them.
-    versions: Vec<IndexedVersion>,
+    #[serde(default)]
+    previous_versions: Vec<IndexedVersion>,
 }
 
 #[derive(Debug, Deserialize)]
 struct IndexedVersion {
     version: String,
     release: String,
-    built_at_level: Option<u64>,
-    assets: Vec<IndexedAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IndexedAsset {
-    /// Present exactly when the payload is platform-specific.
-    platform: Option<String>,
 }
 
 // ── Tool input ────────────────────────────────────────────────────────────────
@@ -111,7 +107,7 @@ pub fn run(raw: &str, http: &mut dyn Http, host_roots: &[HostRoot]) -> Value {
     if params_value.get("registry").is_some() {
         return fail_msg(
             "the 'registry' input was removed; pass the index URL or file path as 'index' \
-             (omit it for the latest default-artifacts release)",
+             (omit it for the latest murmur-artifacts release)",
         );
     }
 
@@ -141,9 +137,9 @@ pub fn run(raw: &str, http: &mut dyn Http, host_roots: &[HostRoot]) -> Value {
         Err(e) => return e,
     };
 
-    let results: Vec<Value> = rank_and_limit(index.artifacts, &index.scope, &query_lower, limit)
+    let results: Vec<Value> = rank_and_limit(index.artifacts, &query_lower, limit)
         .into_iter()
-        .map(|artifact| result_row(&index.scope, artifact))
+        .map(result_row)
         .collect();
     let count = results.len();
     let message = if count == 0 {
@@ -153,7 +149,7 @@ pub fn run(raw: &str, http: &mut dyn Http, host_roots: &[HostRoot]) -> Value {
     };
     ok_with(
         &message,
-        json!({ "index": source, "scope": index.scope, "count": count, "results": results }),
+        json!({ "index": source, "count": count, "results": results }),
         format!("{count} result(s)"),
     )
 }
@@ -174,8 +170,9 @@ fn load_index(source: &str, http: &mut dyn Http, host_roots: &[HostRoot]) -> Res
     read_index(&bytes, source)
 }
 
-/// Parses `bytes` read from `source` as a schema 2 artifact index. A schema 1 index is refused
-/// with the command its publisher regenerates it with.
+/// Parses `bytes` read from `source` as a schema 1 artifact index. An index in the earlier
+/// format, which carries `schema_version`, is refused with the command its publisher regenerates
+/// it with.
 fn read_index(bytes: &[u8], source: &str) -> Result<Index, Value> {
     let parse_error = |detail: String| {
         err_result(
@@ -189,41 +186,35 @@ fn read_index(bytes: &[u8], source: &str) -> Result<Index, Value> {
         return Err(parse_error("the document is not a JSON object".to_string()));
     };
 
-    match root.get("schema_version") {
-        Some(Value::Number(n)) if n.as_u64() == Some(INDEX_SCHEMA_VERSION) => {}
-        Some(Value::Number(n)) if n.as_u64() == Some(1) => return Err(schema_1_error(source)),
-        Some(Value::String(s)) if s == "1" => return Err(schema_1_error(source)),
+    if let Some(earlier) = root.get("schema_version") {
+        return Err(err_result(
+            err::SCHEMA_ERROR,
+            format!(
+                "{source} is a schema_version {earlier} artifact index, and this tool reads only \
+                 schema 1; its publisher regenerates it with \
+                 `mur index <dir> --repo <owner>/<repo> --release <tag>`"
+            ),
+        ));
+    }
+    match root.get("schema") {
+        Some(Value::Number(n)) if n.as_u64() == Some(INDEX_SCHEMA) => {}
         Some(other) => {
             return Err(err_result(
                 err::SCHEMA_ERROR,
                 format!(
-                    "{source} has schema_version {other}; this tool reads only schema 2 \
-                     artifact indexes"
+                    "{source} has schema {other}; this tool reads only schema 1 artifact indexes"
                 ),
             ))
         }
         None => {
             return Err(err_result(
                 err::SCHEMA_ERROR,
-                format!(
-                    "{source} has no schema_version; this tool reads only schema 2 artifact \
-                     indexes"
-                ),
+                format!("{source} has no schema; this tool reads only schema 1 artifact indexes"),
             ))
         }
     }
 
     serde_json::from_value(value).map_err(|e| parse_error(e.to_string()))
-}
-
-fn schema_1_error(source: &str) -> Value {
-    err_result(
-        err::SCHEMA_ERROR,
-        format!(
-            "{source} is a schema 1 artifact index, and this tool reads only schema 2; its \
-             publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`"
-        ),
-    )
 }
 
 // ── Filter and rank ───────────────────────────────────────────────────────────
@@ -232,7 +223,6 @@ fn schema_1_error(source: &str) -> Value {
 /// The sort is stable, so the index's name order holds within a rank.
 fn rank_and_limit(
     artifacts: Vec<IndexedArtifact>,
-    scope: &str,
     query: &str,
     limit: usize,
 ) -> Vec<IndexedArtifact> {
@@ -240,17 +230,14 @@ fn rank_and_limit(
         .into_iter()
         .filter_map(|a| {
             let name_lower = a.name.to_lowercase();
-            let full_lower = format!("{scope}/{name_lower}").to_lowercase();
+            let full_lower = format!("{}/{name_lower}", a.scope).to_lowercase();
             let rank = if full_lower == query || name_lower == query {
                 0 // exact name match
             } else if full_lower.starts_with(query) || name_lower.starts_with(query) {
                 1 // name prefix match
             } else {
                 let in_name = full_lower.contains(query);
-                let in_desc = a
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(query));
+                let in_desc = a.description.to_lowercase().contains(query);
                 let in_tags = a.tags.iter().any(|t| t.to_lowercase().contains(query));
                 if in_name || in_desc || in_tags {
                     2 // substring match in name, description, or tags
@@ -266,37 +253,26 @@ fn rank_and_limit(
     ranked.into_iter().take(limit).map(|(_, a)| a).collect()
 }
 
-/// One result: the artifact under its full `<scope>/<name>`, every version in the index's
-/// order. It states what is published; whether a version fits is `mur`'s call at install.
-fn result_row(scope: &str, artifact: IndexedArtifact) -> Value {
-    let versions: Vec<Value> = artifact
-        .versions
-        .into_iter()
-        .map(|v| {
-            json!({
-                "version": v.version,
-                "release": v.release,
-                "built_at_level": v.built_at_level,
-                "platforms": platforms(&v.assets),
-            })
-        })
+/// One result: the artifact under its full `<scope>/<name>`, every version newest first. It
+/// states what is published; whether a version fits is `mur`'s call at install.
+fn result_row(artifact: IndexedArtifact) -> Value {
+    let newest = json!({ "version": artifact.version, "release": artifact.release });
+    let versions: Vec<Value> = std::iter::once(newest)
+        .chain(
+            artifact
+                .previous_versions
+                .into_iter()
+                .map(|v| json!({ "version": v.version, "release": v.release })),
+        )
         .collect();
+    let description = (!artifact.description.is_empty()).then_some(artifact.description);
     json!({
-        "name": format!("{scope}/{}", artifact.name),
-        "runtime": artifact.runtime,
-        "description": artifact.description,
+        "name": format!("{}/{}", artifact.scope, artifact.name),
+        "runtime": artifact.kind,
+        "description": description,
         "tags": artifact.tags,
         "versions": versions,
     })
-}
-
-/// The platforms a version's payloads cover, sorted and deduplicated; `any` stands for a
-/// platform-independent payload.
-fn platforms(assets: &[IndexedAsset]) -> BTreeSet<String> {
-    assets
-        .iter()
-        .map(|a| a.platform.clone().unwrap_or_else(|| "any".to_string()))
-        .collect()
 }
 
 // ── Output constructors ───────────────────────────────────────────────────────
@@ -375,11 +351,14 @@ mod tests {
 
     fn artifact(name: &str, description: Option<&str>, tags: &[&str]) -> IndexedArtifact {
         IndexedArtifact {
+            scope: "acme".into(),
             name: name.into(),
-            runtime: "tool".into(),
-            description: description.map(Into::into),
+            kind: "tool".into(),
+            description: description.unwrap_or_default().into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
-            versions: vec![],
+            version: "0.1.0".into(),
+            release: "v1".into(),
+            previous_versions: vec![],
         }
     }
 
@@ -387,13 +366,21 @@ mod tests {
         results.iter().map(|a| a.name.as_str()).collect()
     }
 
-    fn index_json(schema_version: Value, artifacts: Value) -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "schema_version": schema_version,
-            "scope": "acme",
-            "artifacts": artifacts,
-        }))
-        .unwrap()
+    fn index_json(schema: Value, artifacts: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "schema": schema, "artifacts": artifacts })).unwrap()
+    }
+
+    /// One schema 1 artifact entry in scope `acme`, its newest version 0.2.0 and 0.1.0 before it.
+    fn tool_x() -> Value {
+        json!({
+            "scope": "acme", "name": "tool-x", "kind": "tool", "description": "", "tags": ["x"],
+            "version": "0.2.0", "release": "v2", "sha256": "00",
+            "exports": ["murmur:tool/run@1.0.0"], "imports": [],
+            "previous_versions": [{
+                "version": "0.1.0", "release": "v1", "sha256": "11",
+                "exports": ["murmur:tool/run@1.0.0"], "imports": []
+            }]
+        })
     }
 
     fn message(out: &Value) -> &str {
@@ -461,7 +448,7 @@ mod tests {
             assert_eq!(
                 message(&out),
                 "the 'registry' input was removed; pass the index URL or file path as 'index' \
-                 (omit it for the latest default-artifacts release)"
+                 (omit it for the latest murmur-artifacts release)"
             );
         }
     }
@@ -504,7 +491,7 @@ mod tests {
         assert_eq!(message(&out), "no results for 'zzz'");
         assert_eq!(out["summary"], "0 result(s)");
         assert_eq!(out["data"]["count"], 0);
-        assert_eq!(out["data"]["scope"], "murmur");
+        assert!(out["data"].get("scope").is_none(), "{out}");
         assert_eq!(out["data"]["index"], FIXTURE);
         assert_eq!(out["count"], out["data"]["count"]);
     }
@@ -526,8 +513,8 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_1_file_is_a_schema_error() {
-        let index = "tests/fixtures/artifacts-index-schema1.json";
+    fn an_earlier_format_file_is_a_schema_error() {
+        let index = "tests/fixtures/artifacts-index-schema-version-2.json";
         let out = run(&json!({ "data": { "query": "git", "index": index } }).to_string());
         assert_eq!(out["error_kind"], err::SCHEMA_ERROR, "{out}");
         assert!(message(&out).starts_with(index));
@@ -592,58 +579,58 @@ mod tests {
     // ── reading the index ──
 
     #[test]
-    fn read_index_reads_schema_2() {
-        let bytes = index_json(
-            json!(2),
-            json!([{
-                "name": "tool-x", "runtime": "tool", "tags": ["x"],
-                "versions": [{
-                    "version": "0.1.0", "release": "v1", "built_at_level": 1,
-                    "interfaces": ["murmur:tool/run@1.0.0"],
-                    "assets": [{"file": "tool-x-0.1.0.mur.zip", "sha256": "00"}]
-                }]
-            }]),
+    fn read_index_reads_schema_1() {
+        let index = read_index(&index_json(json!(1), json!([tool_x()])), "src").unwrap();
+        let artifact = &index.artifacts[0];
+        assert_eq!(
+            (artifact.scope.as_str(), artifact.name.as_str()),
+            ("acme", "tool-x")
         );
-        let index = read_index(&bytes, "src").unwrap();
-        assert_eq!(index.scope, "acme");
-        assert_eq!(index.artifacts[0].versions[0].built_at_level, Some(1));
-        assert_eq!(index.artifacts[0].description, None);
+        assert_eq!(
+            (artifact.version.as_str(), artifact.release.as_str()),
+            ("0.2.0", "v2")
+        );
+        assert_eq!(artifact.previous_versions[0].version, "0.1.0");
+        assert_eq!(artifact.description, "");
     }
 
     #[test]
-    fn read_index_refuses_schema_1_as_string_and_integer() {
-        for v in [json!("1"), json!(1)] {
-            let out = read_index(&index_json(v, json!([])), "src").unwrap_err();
+    fn read_index_refuses_the_earlier_format() {
+        for v in [json!(2), json!("1"), json!(1)] {
+            let bytes =
+                serde_json::to_vec(&json!({ "schema_version": v, "artifacts": [] })).unwrap();
+            let out = read_index(&bytes, "src").unwrap_err();
             assert_eq!(out["error_kind"], err::SCHEMA_ERROR);
             assert_eq!(
                 message(&out),
-                "src is a schema 1 artifact index, and this tool reads only schema 2; its \
-                 publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`"
+                format!(
+                    "src is a schema_version {v} artifact index, and this tool reads only schema 1; \
+                     its publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`"
+                )
             );
         }
     }
 
     #[test]
-    fn read_index_refuses_other_schema_versions() {
+    fn read_index_refuses_other_schemas() {
         let out = read_index(&index_json(json!(3), json!([])), "src").unwrap_err();
         assert_eq!(out["error_kind"], err::SCHEMA_ERROR);
         assert_eq!(
             message(&out),
-            "src has schema_version 3; this tool reads only schema 2 artifact indexes"
+            "src has schema 3; this tool reads only schema 1 artifact indexes"
         );
-        let out = read_index(&index_json(json!("2"), json!([])), "src").unwrap_err();
+        let out = read_index(&index_json(json!("1"), json!([])), "src").unwrap_err();
         assert_eq!(out["error_kind"], err::SCHEMA_ERROR);
-        assert!(message(&out).contains(r#"schema_version "2""#));
+        assert!(message(&out).contains(r#"schema "1""#));
     }
 
     #[test]
-    fn read_index_refuses_a_missing_schema_version() {
-        let bytes = br#"{"scope":"acme","artifacts":[]}"#;
-        let out = read_index(bytes, "src").unwrap_err();
+    fn read_index_refuses_a_missing_schema() {
+        let out = read_index(br#"{"artifacts":[]}"#, "src").unwrap_err();
         assert_eq!(out["error_kind"], err::SCHEMA_ERROR);
         assert_eq!(
             message(&out),
-            "src has no schema_version; this tool reads only schema 2 artifact indexes"
+            "src has no schema; this tool reads only schema 1 artifact indexes"
         );
     }
 
@@ -658,46 +645,32 @@ mod tests {
 
     #[test]
     fn read_index_names_a_missing_field() {
-        let bytes = index_json(json!(2), json!([{"name": "tool-x", "runtime": "tool"}]));
+        let bytes = index_json(
+            json!(1),
+            json!([{"scope": "acme", "name": "tool-x", "kind": "tool"}]),
+        );
         let out = read_index(&bytes, "src").unwrap_err();
         assert_eq!(out["error_kind"], err::PARSE_ERROR);
         assert!(message(&out).contains("src"));
-        assert!(message(&out).contains("versions"), "{out}");
+        assert!(message(&out).contains("version"), "{out}");
     }
 
     // ── results ──
 
     #[test]
-    fn missing_built_at_level_is_null() {
-        let bytes = index_json(
-            json!(2),
-            json!([{
-                "name": "tool-x", "runtime": "tool", "tags": [],
-                "versions": [{"version": "0.1.0", "release": "v1", "interfaces": [],
-                              "assets": [{"file": "tool-x-0.1.0.mur.zip", "sha256": "00"}]}]
-            }]),
-        );
-        let mut index = read_index(&bytes, "src").unwrap();
-        let row = result_row(&index.scope, index.artifacts.remove(0));
+    fn a_result_lists_every_version_newest_first() {
+        let mut index = read_index(&index_json(json!(1), json!([tool_x()])), "src").unwrap();
+        let row = result_row(index.artifacts.remove(0));
         assert_eq!(row["name"], "acme/tool-x");
+        assert_eq!(row["runtime"], "tool");
         assert_eq!(row["description"], Value::Null);
-        assert_eq!(row["versions"][0]["built_at_level"], Value::Null);
-        assert_eq!(row["versions"][0]["platforms"], json!(["any"]));
-    }
-
-    #[test]
-    fn platforms_are_sorted_deduplicated_with_any_first() {
-        let asset = |p: Option<&str>| IndexedAsset {
-            platform: p.map(Into::into),
-        };
-        let assets = [
-            asset(Some("linux-x86_64")),
-            asset(Some("darwin-aarch64")),
-            asset(Some("linux-x86_64")),
-            asset(None),
-        ];
-        let got: Vec<String> = platforms(&assets).into_iter().collect();
-        assert_eq!(got, ["any", "darwin-aarch64", "linux-x86_64"]);
+        assert_eq!(
+            row["versions"],
+            json!([
+                {"version": "0.2.0", "release": "v2"},
+                {"version": "0.1.0", "release": "v1"}
+            ])
+        );
     }
 
     #[test]
@@ -709,12 +682,9 @@ mod tests {
                 artifact("git", None, &[]),
             ]
         };
+        assert_eq!(names(&rank_and_limit(artifacts(), "git", 10))[0], "git");
         assert_eq!(
-            names(&rank_and_limit(artifacts(), "acme", "git", 10))[0],
-            "git"
-        );
-        assert_eq!(
-            names(&rank_and_limit(artifacts(), "acme", "acme/tool-git", 10)),
+            names(&rank_and_limit(artifacts(), "acme/tool-git", 10)),
             ["tool-git", "tool-git-extras"]
         );
     }
@@ -725,14 +695,14 @@ mod tests {
             artifact("tool-desc-editor", Some("git operations"), &[]),
             artifact("git-tool", None, &[]),
         ];
-        let results = rank_and_limit(artifacts, "acme", "git", 10);
+        let results = rank_and_limit(artifacts, "git", 10);
         assert_eq!(names(&results), ["git-tool", "tool-desc-editor"]);
     }
 
     #[test]
     fn rank_scope_prefix_matches_every_artifact() {
         let artifacts = vec![artifact("b", None, &[]), artifact("a", None, &[])];
-        let results = rank_and_limit(artifacts, "acme", "acme/", 10);
+        let results = rank_and_limit(artifacts, "acme/", 10);
         assert_eq!(names(&results), ["b", "a"]);
     }
 
@@ -743,7 +713,7 @@ mod tests {
             artifact("tool-b", None, &["PATCHING"]),
             artifact("tool-c", None, &[]),
         ];
-        let results = rank_and_limit(artifacts, "acme", "patch", 10);
+        let results = rank_and_limit(artifacts, "patch", 10);
         assert_eq!(names(&results), ["tool-a", "tool-b"]);
     }
 
@@ -752,13 +722,13 @@ mod tests {
         let artifacts: Vec<IndexedArtifact> = (0..20)
             .map(|i| artifact(&format!("tool-{i}"), None, &["murmur"]))
             .collect();
-        assert_eq!(rank_and_limit(artifacts, "acme", "murmur", 3).len(), 3);
+        assert_eq!(rank_and_limit(artifacts, "murmur", 3).len(), 3);
     }
 
     #[test]
     fn rank_no_match_returns_empty() {
         let artifacts = vec![artifact("tool-git", None, &[])];
-        assert!(rank_and_limit(artifacts, "acme", "zzznomatch", 10).is_empty());
+        assert!(rank_and_limit(artifacts, "zzznomatch", 10).is_empty());
     }
 
     // ── output constructors ──

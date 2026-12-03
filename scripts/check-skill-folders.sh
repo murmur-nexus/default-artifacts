@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that every skill folder follows the Agent Skills standard (agentskills.io), so
-# `npx skills add murmur-nexus/default-artifacts` installs it into any agent and
+# `npx skills add murmur-nexus/murmur-artifacts` installs it into any agent and
 # `mur build <folder>` packs it.
 #
 # A skill is a folder `skills/<name>/` whose root holds a file named exactly

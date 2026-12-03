@@ -52,7 +52,7 @@ pub fn open(repo: &Path) -> rusqlite::Result<Connection> {
 /// - `cache_size = -65536` lets the page cache grow to 64 MiB (it fills only as pages are read;
 ///   murmur gives a WASM tool 512 MiB by default). With the default 2 MiB, re-resolving every
 ///   edge of a large graph evicts and re-reads pages throughout, and each re-read is a WASI host
-///   call: a no-op re-index of the default-artifacts tree took 3.8× the native time, and 1.0×
+///   call: a no-op re-index of the murmur-artifacts tree took 3.8× the native time, and 1.0×
 ///   with the larger cache.
 fn tune(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;

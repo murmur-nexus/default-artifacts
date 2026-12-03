@@ -9,17 +9,17 @@
 # GitHub would serve it.
 #
 # A loopback fake of the GitHub REST API (Python 3 standard library, below) serves
-# the release as the latest release of murmur-nexus/default-artifacts:
+# the release as the latest release of murmur-nexus/murmur-artifacts:
 #
-#   /repos/murmur-nexus/default-artifacts                    the owner id mur checks
-#   /repos/murmur-nexus/default-artifacts/releases/latest    <tag>, one asset per file
-#   /repos/murmur-nexus/default-artifacts/releases/tags/<tag>   the same
-#   /repos/murmur-nexus/default-artifacts/releases/assets/<id>  that file's bytes
+#   /repos/murmur-nexus/murmur-artifacts                    the owner and repository ids mur checks
+#   /repos/murmur-nexus/murmur-artifacts/releases/latest    <tag>, one asset per file
+#   /repos/murmur-nexus/murmur-artifacts/releases/tags/<tag>   the same
+#   /repos/murmur-nexus/murmur-artifacts/releases/assets/<id>  that file's bytes
 #
 # Then, with a scratch HOME and MUR_GITHUB_API_BASE pointed at the fake, every
 # version in <release-dir>/artifacts-index.json whose `release` is <tag> is
-# installed with `mur install -g murmur/<name>@<version>`, and each asset file is
-# asserted under
+# installed with `mur install -g murmur/<name>@<version>`, and its payload
+# <name>-<version>.mur.zip is asserted under
 # $HOME/.murmur/artifacts/murmur/<name>/<version>/. Versions an earlier release
 # published are not installed: their assets are on that release, not in this
 # directory.
@@ -51,7 +51,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
 
 OWNER_ID=190196424
-REPO="murmur-nexus/default-artifacts"
+# GitHub's id of murmur-nexus/murmur-artifacts. Every attestation this repository's releases
+# carry names it, including those signed while it was named default-artifacts.
+REPO_ID=1306492899
+REPO="murmur-nexus/murmur-artifacts"
 
 usage() {
     echo "usage: $0 <release-dir> --release <tag> [--require-attestation <signer>]" >&2
@@ -97,7 +100,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-release_dir, tag, repo, owner_id, port_file = sys.argv[1:6]
+release_dir, tag, repo, owner_id, repo_id, port_file = sys.argv[1:7]
 files = sorted(
     name for name in os.listdir(release_dir)
     if os.path.isfile(os.path.join(release_dir, name))
@@ -112,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == prefix:
-            return self.send(200, json.dumps({"owner": {"id": int(owner_id)}}).encode())
+            return self.send(200, json.dumps({"id": int(repo_id), "owner": {"id": int(owner_id)}}).encode())
         if path in (f"{prefix}/releases/latest", f"{prefix}/releases/tags/{tag}"):
             return self.send(200, release)
         if path.startswith(f"{prefix}/releases/assets/"):
@@ -140,7 +143,7 @@ os.rename(port_file + ".tmp", port_file)
 server.serve_forever()
 PY
 
-python3 -I "$WORK/fake_github.py" "$RELEASE_DIR" "$TAG" "$REPO" "$OWNER_ID" "$WORK/port" &
+python3 -I "$WORK/fake_github.py" "$RELEASE_DIR" "$TAG" "$REPO" "$OWNER_ID" "$REPO_ID" "$WORK/port" &
 FAKE_PID=$!
 for _ in $(seq 1 100); do
     [ -f "$WORK/port" ] && break
@@ -155,13 +158,16 @@ port="$(cat "$WORK/port")"
 export MUR_GITHUB_API_BASE="http://127.0.0.1:$port"
 unset GITHUB_TOKEN GH_TOKEN
 
-# What to install: <name>\t<version>\t<file> per asset of each version
-# this release adds. With no index there is nothing to enumerate, so the first zip's
+# What to install: <name>\t<version>\t<file> for each version this release adds. A
+# schema 1 index holds an artifact's newest version inline and every older one under
+# previous_versions; a version's payload is <name>-<version>.mur.zip. With no index there is nothing to enumerate, so the first zip's
 # name and version stand in, and the install below fails the way a consumer's would.
 if [ -f "$INDEX" ]; then
     plan="$(jq -r --arg tag "$TAG" '
-        .artifacts[] as $a | $a.versions[] | select(.release == $tag) as $v
-        | $v.assets[] | [$a.name, $v.version, .file] | @tsv
+        .artifacts[] as $a
+        | ([{ version: $a.version, release: $a.release }] + $a.previous_versions)[]
+        | select(.release == $tag)
+        | [$a.name, .version, "\($a.name)-\(.version).mur.zip"] | @tsv
     ' "$INDEX")"
     if [ -z "$plan" ]; then
         echo "error: $INDEX lists no version released as $TAG" >&2

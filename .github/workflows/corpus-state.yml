@@ -31,12 +31,12 @@ jobs:
     # than burning the runner's own limit.
     timeout-minutes: 30
     steps:
-      - name: Check out default-artifacts
+      - name: Check out murmur-artifacts
         # Both repositories nest under $GITHUB_WORKSPACE: actions/checkout rejects a path
         # that escapes it, so this is the sibling layout that passes its validation.
         uses: actions/checkout@v4
         with:
-          path: default-artifacts
+          path: murmur-artifacts
 
       - name: Check out murmur
         # Its default branch, not a pinned SHA: the point of this job is that a runtime
@@ -67,7 +67,7 @@ jobs:
           # Relative to $GITHUB_WORKSPACE, which holds two repositories here rather than one
           # workspace at its root.
           workspaces: |
-            default-artifacts
+            murmur-artifacts
             murmur
 
       - name: Install libseccomp
@@ -105,7 +105,7 @@ jobs:
           fi
 
       - name: Run the corpus state tests
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         env:
           MUR_BIN: ${{ github.workspace }}/murmur/target/debug/mur
         run: |

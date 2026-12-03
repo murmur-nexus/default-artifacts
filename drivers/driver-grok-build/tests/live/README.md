@@ -258,10 +258,10 @@ api_key = "xai-test"
 ```bash
 # install (the real toolchain homes, so rustup does not reinstall into the scratch HOME)
 HOME=$G/home RUSTUP_HOME=~/.rustup CARGO_HOME=~/.cargo \
-  WASI_SDK_CACHE=~/.cache/murmur-default-artifacts \
+  WASI_SDK_CACHE=~/.cache/murmur-murmur-artifacts \
   ./scripts/local-install.sh driver-grok-build $G/capsule
 HOME=$G/home RUSTUP_HOME=~/.rustup CARGO_HOME=~/.cargo \
-  WASI_SDK_CACHE=~/.cache/murmur-default-artifacts \
+  WASI_SDK_CACHE=~/.cache/murmur-murmur-artifacts \
   ./scripts/local-install.sh tool-read $G/capsule
 mkdir -p $G/home/.grok $G/work && echo "hello from the guest run" > $G/work/hello.txt
 printf 'CALL_TOOL=use_tool:murmur__tool-read TOOL_INPUT={"path":"hello.txt"}' > $G/task1.md

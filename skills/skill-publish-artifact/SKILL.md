@@ -3,7 +3,7 @@ name: skill-publish-artifact
 description: "Make a GitHub repository ready for MAP (map.murmur.nexus) to list its Murmur .mur.zip artifacts. Works out the situation — no publishing repo yet, a project repo that builds artifacts on the side, an existing murmur-artifacts repo, or a new version of a listed artifact — then checks MAP's minimum requirements (a public repo named murmur-artifacts with its topic, artifacts-index.json on the latest release, one release per version, the same version in file, manifest and tag, unique names) and the ideal layout with gh, git and mur, and writes a readiness report before changing anything. Hands the person every command that changes GitHub instead of running it. Use when publishing Murmur artifacts, setting up or auditing a murmur-artifacts repo, releasing a new version of an artifact, or finding out why MAP does not list one."
 compatibility: Requires mur and gh on the host, and a GitHub account that owns the publishing scope
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 # Publish Murmur artifacts so MAP lists them
 
@@ -22,7 +22,7 @@ packaging an artifact itself is elsewhere:
 
 | For | See |
 |---|---|
-| An artifact's `murmur.yaml` | the skill `skill-create-manifest`: `npx skills add murmur-nexus/default-artifacts --skill skill-create-manifest` |
+| An artifact's `murmur.yaml` | the skill `skill-create-manifest`: `npx skills add murmur-nexus/murmur-artifacts --skill skill-create-manifest` |
 | A skill artifact | `https://docs.murmur.nexus/how-to/package-skill-artifact/` |
 | A WASM tool | `https://docs.murmur.nexus/language-guides/python/` |
 | The build, index and upload commands | `https://docs.murmur.nexus/how-to/publish-artifact-source/` |
@@ -289,15 +289,16 @@ name, version and tag filled in:
 2. **The index lists the version.**
    `mur search "" --index https://github.com/<owner>/murmur-artifacts/releases/latest/download/artifacts-index.json`
    shows a `<scope>/<name>` row at the new version.
-3. **It installs.** With the source in `~/.murmur/config.yaml`:
+3. **It installs.** `mur` asks `<owner>/murmur-artifacts` for the scope `<scope>` with no source
+   configured, and fetches only from the scopes `registry.scopes.allow` lists, `murmur` alone
+   until a config file names more. Allow the scope, then install:
 
-   ```yaml
-   registry:
-     sources:
-       - repo: <owner>/murmur-artifacts
+   ```bash
+   mur config set -g registry.scopes.allow murmur,<scope>
+   mur install <scope>/<name>@<version>
    ```
 
-   `mur install <scope>/<name>@<version>` succeeds.
+   The install succeeds. Without the first command it is refused with `E-REG-018`.
 4. **A skill installs from git.** Once `main` holds it,
    `npx skills add <owner>/murmur-artifacts --skill <name> --list` finds it.
 5. **MAP lists it.** After the next nightly crawl, at midnight US Eastern time, the artifact shows at

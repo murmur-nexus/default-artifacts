@@ -359,7 +359,7 @@ fn scenario_14_bad_repo_path_failed() {
 // ── Scenario 15: SWE-bench go/no-go is an external manual follow-up ────────────
 //
 // Scenario 15 (the SWE-bench go/no-go comparison) is NOT covered here: it is an
-// external, manual evaluation activity outside default-artifacts' build+install
+// external, manual evaluation activity outside murmur-artifacts' build+install
 // scope. Documented as such in the build summary. No automated assertion exists
 // for it by design.
 

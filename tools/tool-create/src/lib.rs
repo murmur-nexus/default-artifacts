@@ -256,7 +256,7 @@ pub mod logic {
 //! Keeping the logic outside the gate is what lets the tests at the bottom of this file
 //! run at all.
 //!
-//! Reference implementations in murmur's default-artifacts repository:
+//! Reference implementations in murmur's murmur-artifacts repository:
 //! `hooks/hook-compact`, `hooks/hook-memory` and
 //! `hooks/hook-regression-verifier`.
 

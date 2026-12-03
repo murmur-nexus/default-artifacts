@@ -22,7 +22,7 @@
 #   - the directory's basename differs from `name:`. `mur index` and the release
 #     asset names take the name from the manifest, and every script here finds an
 #     artifact by its directory, so the two must be one string;
-#   - the name starts with `murmur-`. A default artifact installs as
+#   - the name starts with `murmur-`. An artifact from this repository installs as
 #     `murmur/<name>`, so the prefix would read `murmur/murmur-...`;
 #   - `name:`, `version:` or `runtime:` is missing;
 #   - `implementation:` is anything other than `wasm`. Absent means wasm, as it

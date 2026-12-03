@@ -13,7 +13,7 @@
 #   - `claude` on PATH, logged in to a subscription;
 #   - python3, and a murmur git checkout to check the `mur` commit against.
 #
-# Usage (from the default-artifacts repo root):
+# Usage (from the murmur-artifacts repo root):
 #   MUR_BIN=/path/to/mur drivers/driver-claude-code/tests/live/image-check.sh
 #
 # Env:
@@ -32,7 +32,7 @@ MURMUR_DIR="${MURMUR_DIR:-/space/_murmur/murmur}"
 MODEL="${MODEL:-haiku}"
 
 if [ ! -f "$LIVE_DIR/picture.py" ] || [ ! -x "$REPO_ROOT/scripts/local-install.sh" ]; then
-  echo "image-check: run this from the default-artifacts repo root" >&2
+  echo "image-check: run this from the murmur-artifacts repo root" >&2
   exit 1
 fi
 

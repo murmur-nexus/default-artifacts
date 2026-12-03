@@ -43,7 +43,7 @@ wrong: the repository has to live under the account that owns the scope; create 
 ## R2 — named `murmur-artifacts`
 
 **Rule.** The repository's name is exactly `murmur-artifacts`. MAP's crawler accepts no other name.
-The one exception is the reserved `murmur` scope, which `murmur-nexus/default-artifacts` serves;
+The one exception is the reserved `murmur` scope, which `murmur-nexus/murmur-artifacts` serves;
 no publisher's repository is that exception.
 
 **Check.** The same `gh repo view` as R1.
@@ -84,7 +84,7 @@ that also lists every earlier version (`mur index --merge`, as `assets/release.y
 gh release view --repo "$REPO" --json tagName,isDraft,isImmutable,assets --jq '{tagName, assets: [.assets[].name]}'
 gh release download --repo "$REPO" --pattern artifacts-index.json --dir "$WORK"
 mur search "" --index "$WORK/artifacts-index.json" --limit 1000
-python3 -I -c 'import json,sys; i=json.load(open(sys.argv[1])); print(i["schema_version"], i["scope"]); [print(a["name"], v["version"], v["release"], f["file"]) for a in i["artifacts"] for v in a["versions"] for f in v["assets"]]' "$WORK/artifacts-index.json"
+python3 -I -c 'import json,sys; i=json.load(open(sys.argv[1])); print(i["schema"]); [print(a["scope"], a["name"], v["version"], v["release"], a["name"] + "-" + v["version"] + ".mur.zip") for a in i["artifacts"] for v in [a] + a["previous_versions"]]' "$WORK/artifacts-index.json"
 ```
 
 With no tag, `gh release view` and `gh release download` read the latest release. `mur search ""`
@@ -94,8 +94,13 @@ matches every artifact, and `--index` also takes the URL above.
 
 - `gh release view` names a tag, and its assets hold `artifacts-index.json`;
 - `mur search` exits 0 and prints a table with one `<scope>/<name>` row per artifact;
-- the Python line prints `2 <scope>` first: `schema_version` is 2 and `scope` equals `$SCOPE`;
+- the Python line prints `1` first, the index's `schema`, then one line per version whose first
+  word, the artifact's `scope`, equals `$SCOPE`;
 - every `<release> <file>` pair it prints is an asset of that release (checked under R5).
+
+An index with a `schema_version` key instead of `schema` is the earlier format, which `mur` and MAP
+refuse: the Python line fails with `KeyError: 'schema'`. The fix is the next release made through
+`assets/release.yml`, whose `mur index` writes schema 1.
 
 `release not found` from `gh release view` means the repository has no published release: R4 is
 `missing` (and so are R5 and R6), and the change is the first release. `no assets match the file

@@ -14,7 +14,7 @@
 # A file murmur has that no vendored world references is still informational (ONLY_MURMUR), as
 # guest/deps/murmur-shell/shell-execute.wit legitimately is.
 #
-# Run from anywhere inside a default-artifacts checkout or one of its worktrees. The compared
+# Run from anywhere inside a murmur-artifacts checkout or one of its worktrees. The compared
 # mirror is always the wit/ of the checkout this script belongs to.
 #
 # The pinned commit is MURMUR_REV in .github/workflows/build.yml, read with murmur-pin.sh. Its
@@ -24,7 +24,7 @@
 #   otherwise                    — the directory `murmur` beside the main checkout, where the
 #                                  main checkout is the parent of `git rev-parse --git-common-dir`.
 #                                  A plain checkout and each of its worktrees share that answer,
-#                                  and so does CI's $GITHUB_WORKSPACE/{default-artifacts,murmur}.
+#                                  and so does CI's $GITHUB_WORKSPACE/{murmur-artifacts,murmur}.
 # The root must be the toplevel of a git checkout that holds the pinned commit; an exported tree
 # is refused. This script never fetches: run `git -C <murmur root> fetch origin <commit>`.
 #
@@ -32,7 +32,7 @@
 #
 # Exit codes:
 #   0 — all shared files match and every vendored world resolves
-#   1 — a shared file has drifted, default-artifacts has a file murmur does not, or a vendored
+#   1 — a shared file has drifted, murmur-artifacts has a file murmur does not, or a vendored
 #       world references an interface no vendored file defines
 #   2 — the pin could not be read, murmur was not found or is not a git checkout, the pinned
 #       commit is not in it, or it has no crates/capsule-runtime/wit; nothing was compared
@@ -94,12 +94,12 @@ compare_subtree() {
     local murmur_root="$MURMUR_WIT/$subtree"
 
     if [ ! -d "$da_root" ]; then
-        echo "MISSING_DA   $subtree/  (directory not found in default-artifacts)"
+        echo "MISSING_DA   $subtree/  (directory not found in murmur-artifacts)"
         drift=$((drift + 1))
         return
     fi
 
-    # Files in default-artifacts subtree
+    # Files in murmur-artifacts subtree
     while IFS= read -r rel; do
         local murmur_file="$murmur_root/$rel"
         if [ -f "$murmur_file" ]; then
@@ -257,7 +257,7 @@ echo ""
 echo "Results:"
 printf "  %2d  matching\n"         "$matching"
 printf "  %2d  drifted        (DRIFT — content differs; update whichever side is stale)\n" "$drift"
-printf "  %2d  only-in-da     (ONLY_DA — default-artifacts has this, murmur does not)\n"  "$only_da"
+printf "  %2d  only-in-da     (ONLY_DA — murmur-artifacts has this, murmur does not)\n"  "$only_da"
 printf "  %2d  only-in-murmur (ONLY_MURMUR — murmur has this; informational unless flagged UNRESOLVED above)\n" "$only_murmur"
 printf "  %2d  unresolved     (UNRESOLVED — a vendored world references an interface no vendored file defines)\n" "$unresolved"
 

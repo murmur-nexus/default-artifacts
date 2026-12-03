@@ -514,7 +514,7 @@ fn every_hop_is_checked_against_the_allow_list_the_tool_runs_under() {
     let content = staging.run_one_call(arguments.clone(), &[http_rule(&a), http_rule(&b)], None);
     let data = fenced_json(&content);
     assert_eq!(data["index"], url, "(a) {content}");
-    assert_eq!(data["scope"], "murmur", "(a) {content}");
+    assert!(data.get("scope").is_none(), "(a) {content}");
     assert_eq!(data["count"], 1, "(a) {content}");
     assert_eq!(
         data["results"][0]["name"], "murmur/tool-editor",
@@ -523,8 +523,8 @@ fn every_hop_is_checked_against_the_allow_list_the_tool_runs_under() {
     assert_eq!(
         data["results"][0]["versions"],
         json!([
-            {"version": "0.7.0", "release": "v0.26.0", "built_at_level": 1, "platforms": ["any"]},
-            {"version": "0.6.0", "release": "v0.25.0", "built_at_level": 1, "platforms": ["any"]},
+            {"version": "0.12.0", "release": "v0.32.0"},
+            {"version": "0.11.0", "release": "v0.31.0"},
         ]),
         "(a) {content}"
     );

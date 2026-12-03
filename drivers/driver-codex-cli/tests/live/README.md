@@ -307,7 +307,7 @@ inference:
   model: gpt-5.5
   driver: { artifact: local/driver-codex-cli }
 EOF
-cd <default-artifacts checkout>
+cd <murmur-artifacts checkout>
 ./scripts/local-install.sh tool-read ~/codex-live
 ./scripts/local-install.sh driver-codex-cli ~/codex-live
 ```

@@ -3,16 +3,18 @@
 Searches a Murmur artifact index for artifacts matching a keyword, and lists every published
 version of each match under its full `<scope>/<name>`.
 
-It reads schema 2 indexes, the kind `mur index` writes. A schema 1 index is refused, with the
-`mur index` command its publisher regenerates it with.
+It reads schema 1 indexes: the `artifacts-index.json` `mur index` writes, and MAP's listing at
+`https://map.murmur.nexus/facts.json`. An index in the earlier `schema_version` format is refused,
+with the `mur index` command its publisher regenerates it with.
 
 ## Requires
 
 | Needs | From |
 |---|---|
 | `mur index`, `murmur/<name>` installs, and fit chosen at install | `mur` 0.7.0 or later |
+| Schema 1 indexes from `mur index` and `murmur-nexus/murmur-artifacts` | a `mur` that writes and reads schema 1 |
 | A WASM tool exporting `murmur:tool/run@0.2.0` | `mur` 0.9.0 or later |
-| The default index | a default-artifacts release that publishes `artifacts-index.json`; with none, the default answers `HTTP 404 fetching …` |
+| The default index | a murmur-artifacts release that publishes `artifacts-index.json`; with none, the default answers `HTTP 404 fetching …` |
 
 The tool's description tells the agent to install `<scope>/<name>` with no version and let `mur`
 pick the newest fitting one. A `mur` at v0.6.0 or earlier does not do that.
@@ -25,8 +27,8 @@ pick the newest fitting one. A `mur` at v0.6.0 or earlier does not do that.
 | `index` | no | A URL (`http://`/`https://`), or a path to an `artifacts-index.json` file: relative to the work folder (or the entry's `capabilities.filesystem.scope`), or absolute inside a host folder the session opened |
 | `limit` | no | Maximum number of results. Default: 10 |
 
-With no `index`, the tool reads the index on the latest default-artifacts release:
-`https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json`.
+With no `index`, the tool reads the index on the latest murmur-artifacts release:
+`https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/artifacts-index.json`.
 That URL redirects to `release-assets.githubusercontent.com`, so the network allow-list the tool
 runs under must list both `https://github.com` and `https://release-assets.githubusercontent.com`
 (see [What the capsule must grant](#what-the-capsule-must-grant)).
@@ -42,16 +44,16 @@ description or a tag. Within a rank they keep the index's name order.
 The result's `summary` is `N result(s)`, and its `data` is:
 
 ```json
-{"index": "<url or path read>", "scope": "murmur", "count": 1,
+{"index": "<url or path read>", "count": 1,
  "results": [{"name": "murmur/tool-editor", "runtime": "tool",
-              "description": "Structured file editing interface for Murmur capsules.",
+              "description": "Reads, writes, edits and searches files.",
               "tags": ["tool", "editor"],
-              "versions": [{"version": "0.6.0", "release": "v0.25.0", "built_at_level": 1,
-                            "platforms": ["any"]}]}]}
+              "versions": [{"version": "0.12.0", "release": "v0.32.0"},
+                           {"version": "0.11.0", "release": "v0.31.0"}]}]}
 ```
 
-`versions` is newest first. `platforms` lists the platforms a version's payloads cover, with `any`
-for a platform-independent payload. `built_at_level` is `null` when the index does not record it.
+`versions` is newest first. `description` is `null` when the artifact packs none. An index may
+list several scopes, as MAP's does; each result names its own.
 
 The tool lists what is published, not what will load. `mur` decides fit at install time:
 `mur install <scope>/<name>`, or the `pull-artifact` tool, installs the newest version that fits
@@ -76,7 +78,7 @@ value as the caller wrote it, or the default URL.
 | An absolute path outside every host folder the tool holds | `failed to read <index>: it is outside every host folder this session opens to this tool (<folders>); a relative path opens in the work folder` |
 | The file could not be read | `failed to read <index>: <OS error>` |
 | The index is not JSON, not a JSON object, or a field is missing or of the wrong type | `failed to parse the artifact index from <index>: …` |
-| The index is schema 1, has another `schema_version`, or has none | `<index> is a schema 1 artifact index, …`, `<index> has schema_version <v>; …`, `<index> has no schema_version; …` |
+| The index is in the earlier format, has another `schema`, or has none | `<index> is a schema_version <v> artifact index, …`, `<index> has schema <v>; …`, `<index> has no schema; …` |
 
 The tool also tags each failure with an internal kind (`fetch_error`, `io_error`, `parse_error`,
 `schema_error`); it is not part of what reaches the model.
@@ -103,7 +105,7 @@ capabilities:
       - "https://release-assets.githubusercontent.com"
 artifacts:
   - name: murmur/tool-registry-search
-    version: "0.8.0"
+    version: "0.9.0"
     runtime: tool
     capabilities:            # optional: this tool reaches only these two hosts
       network:

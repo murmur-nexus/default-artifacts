@@ -1,125 +1,91 @@
 {
-  "schema_version": 2,
-  "scope": "murmur",
+  "schema": 1,
   "artifacts": [
     {
+      "scope": "murmur",
       "name": "driver-anthropic",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "Anthropic Messages API inference driver for Murmur agent capsules.",
       "tags": [
         "driver",
         "inference",
         "anthropic"
       ],
-      "versions": [
-        {
-          "version": "0.10.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:stream/events@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-anthropic-0.10.0.mur.zip",
-              "sha256": "e83cf0c2e88f02b4e7bff73aa3c2f23a1746f06b64e13c61c5f7b40af7d665a4"
-            }
-          ]
-        }
-      ]
+      "version": "0.22.0",
+      "release": "v0.42.0",
+      "sha256": "406b37b3ba0098b477b556e7faa6202fea2185dfa666891127ff6ffee843ae4f",
+      "exports": [
+        "murmur:tool/run@0.2.0"
+      ],
+      "imports": [
+        "murmur:stream/events@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "skill-create-manifest",
-      "runtime": "skill",
-      "description": "Skill artifact: complete knowledge for generating valid murmur manifest files",
+      "kind": "skill",
+      "description": "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of Murmur's default artifacts with what each entry needs.",
       "tags": [
         "skill",
         "create",
         "manifest"
       ],
-      "versions": [
-        {
-          "version": "0.1.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "skill-create-manifest-0.1.0.mur.zip",
-              "sha256": "d9a1119dd47a324a348fe48103e12f053efd7bffdd629e9d7442ede98bb17771"
-            }
-          ]
-        }
-      ]
+      "version": "0.18.0",
+      "release": "v0.42.0",
+      "sha256": "8f9a4e50922484eb99a6249949bc5ee1966e89aafe0ec67d1b3c5899ff5ac891",
+      "exports": [],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-editor",
-      "runtime": "tool",
-      "description": "Structured file editing interface for Murmur capsules.",
+      "kind": "tool",
+      "description": "Reads, writes, edits and searches files.",
       "tags": [
         "tool",
         "editor"
       ],
-      "versions": [
+      "version": "0.12.0",
+      "release": "v0.32.0",
+      "sha256": "fe3a3a3bee3f1bce532a2a06306a18a6481c23959ec16d4c495e7b7ab8a66b3f",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [],
+      "previous_versions": [
         {
-          "version": "0.7.0",
-          "release": "v0.26.0",
-          "built_at_level": 1,
-          "interfaces": [
+          "version": "0.11.0",
+          "release": "v0.31.0",
+          "sha256": "eceff3e0e0a93dba481116d4e9c9e800034b440563e7d60f7487eb5ac3e363e9",
+          "exports": [
             "murmur:tool/run@0.1.0"
           ],
-          "assets": [
-            {
-              "file": "tool-editor-0.7.0.mur.zip",
-              "sha256": "ce1816485a890a231e23d4eb9a5e6d9aa91b1100c230d002448a885cb97559b8"
-            }
-          ]
-        },
-        {
-          "version": "0.6.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-editor-0.6.0.mur.zip",
-              "sha256": "b9dc7f51595353d80cb9d0ec70c04afd381842e73b97829a3daf36f30e5dd7f6"
-            }
-          ]
+          "imports": []
         }
       ]
     },
     {
+      "scope": "murmur",
       "name": "tool-git",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Structured git interface for Murmur capsules.",
       "tags": [
         "tool",
         "git"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-git-0.2.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "c771ff6cff43cdb2a4627161e5ab1a866b031a347408a2b4401fd58ea222cc16"
-            },
-            {
-              "file": "tool-git-0.2.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "c771ff6cff43cdb2a4627161e5ab1a866b031a347408a2b4401fd58ea222cc16"
-            }
-          ]
-        }
-      ]
+      "version": "0.9.0",
+      "release": "v0.42.0",
+      "sha256": "c3b7508c7426c0e615ec7181c48ae39fb79ebfdf59b0252212452e829795bbc4",
+      "exports": [
+        "murmur:tool/run@0.2.0"
+      ],
+      "imports": [
+        "murmur:process/process@0.2.0"
+      ],
+      "previous_versions": []
     }
   ]
 }

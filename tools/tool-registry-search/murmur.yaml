@@ -1,14 +1,12 @@
 name: tool-registry-search
-version: 0.8.0
+version: 0.9.0
 runtime: tool
 implementation: wasm
 description: |
-  Search a Murmur artifact index (schema 2) for artifacts matching a keyword.
+  Search a Murmur artifact index (schema 1) for artifacts matching a keyword.
 
   Each result is a full `<scope>/<name>`, such as `murmur/tool-editor`, with every version the
-  index publishes, newest first. Each version comes with the release that holds it, the WIT level
-  it was built at, and the platforms its payloads cover (`any` for a platform-independent
-  payload).
+  index publishes, newest first, each with the release that holds it.
 
   The results list what is published, not what will load in this capsule. `mur` decides fit at
   install time. `mur install <scope>/<name>`, or the `pull-artifact` tool when this capsule may
@@ -16,7 +14,7 @@ description: |
   that does not fit is refused, naming the one that does. So pass `<scope>/<name>` without a
   version.
 
-  By default it searches the index on the latest default-artifacts release.
+  By default it searches the index on the latest murmur-artifacts release.
 
 requires_files:
   - tool_registry_search.wasm
@@ -29,7 +27,7 @@ input_schema:
       description: "Search keyword, matched case-insensitively against the full `<scope>/<name>`, the bare name, the description and the tags."
     index:
       type: string
-      description: "A URL (`http://`/`https://`), or a path to an `artifacts-index.json` file, relative to the working directory or absolute. Omit for the index on the latest default-artifacts release."
+      description: "A URL (`http://`/`https://`), or a path to an `artifacts-index.json` file, relative to the working directory or absolute. Omit for the index on the latest murmur-artifacts release."
     limit:
       type: integer
       description: "Maximum number of results to return. Default: 10."

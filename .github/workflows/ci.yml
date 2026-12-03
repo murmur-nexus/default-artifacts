@@ -95,7 +95,7 @@ jobs:
       # but the ~190 MB download should not repeat on every push.
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/murmur-default-artifacts
+          path: ~/.cache/murmur-murmur-artifacts
           key: wasi-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('wasi-sdk.toml') }}
       - name: Install wasi-sdk
         run: ./scripts/wasi-sdk.sh
@@ -153,7 +153,7 @@ jobs:
   # other is what turns this job red.
   #
   # Both repos are checked out into sibling subdirectories of $GITHUB_WORKSPACE
-  # (default-artifacts/, murmur/). check-wit-sync.sh looks for murmur in the directory
+  # (murmur-artifacts/, murmur/). check-wit-sync.sh looks for murmur in the directory
   # beside the main checkout, which here is $GITHUB_WORKSPACE/murmur.
   # (actions/checkout rejects a path that escapes $GITHUB_WORKSPACE, so murmur
   # cannot be checked out to `../murmur`; nesting both under the workspace is the
@@ -161,16 +161,16 @@ jobs:
   wit-sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out default-artifacts
+      - name: Check out murmur-artifacts
         uses: actions/checkout@v4
         with:
-          path: default-artifacts
+          path: murmur-artifacts
 
       # murmur-pin.sh fails on no `  MURMUR_REV: <40-hex SHA>` line in build.yml, or on more
       # than one. `rev=` on its own line, so that failure fails the step.
       - name: Read MURMUR_REV from build.yml
         id: murmur-rev
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: |
           rev=$(./scripts/murmur-pin.sh)
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
@@ -184,7 +184,7 @@ jobs:
           path: murmur
 
       - name: Check artifact-facing WIT files are in sync with murmur
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: ./scripts/check-wit-sync.sh
 
   # Hold every artifact version a README, skill or BUILD.md copies to the `version:` in that
@@ -221,17 +221,17 @@ jobs:
     steps:
       # Both repositories nest under $GITHUB_WORKSPACE: actions/checkout rejects a path
       # that escapes it, so this is the sibling layout that passes its validation.
-      - name: Check out default-artifacts
+      - name: Check out murmur-artifacts
         uses: actions/checkout@v4
         with:
-          path: default-artifacts
+          path: murmur-artifacts
 
       # murmur-pin.sh fails on no `  MURMUR_REV: <40-hex SHA>` line under build.yml's
       # top-level `env:`, or on more than one, rather than building some other mur.
       # `rev=` on its own line, so that failure fails the step.
       - name: Read MURMUR_REV from build.yml
         id: murmur-rev
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: |
           rev=$(./scripts/murmur-pin.sh)
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
@@ -280,7 +280,7 @@ jobs:
         with:
           key: build-isolation
           workspaces: |
-            default-artifacts
+            murmur-artifacts
             murmur
 
       # Pinned WASI C toolchain (wasi-sdk.toml), as in build-and-test: the release
@@ -288,12 +288,12 @@ jobs:
       # tool-code-coverage and tool-code-graph, and tool-code-graph's tree-sitter, with it.
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/murmur-default-artifacts
-          key: wasi-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('default-artifacts/wasi-sdk.toml') }}
+          path: ~/.cache/murmur-murmur-artifacts
+          key: wasi-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('murmur-artifacts/wasi-sdk.toml') }}
       - name: Install wasi-sdk
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: ./scripts/wasi-sdk.sh
 
       - name: Check every artifact packs the same bytes alone as in the release build
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: ./scripts/check-build-isolation.sh

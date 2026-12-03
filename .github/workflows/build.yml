@@ -21,10 +21,10 @@ env:
   # murmur could change either between two runs over one commit, and the bytes gate would
   # then refuse a republish that changed nothing here. Move it deliberately, in its own
   # commit, and only to a murmur whose `mur install` reads what this one writes.
-  MURMUR_REV: fe394dab8e8dc4e18925728b7501ecdcf0db26a8
+  MURMUR_REV: 2c51a523e0b7f8a62dcf01fd153bdbacab20174a
 
 # Publish a GitHub Release for every version tag: every artifact packed by `mur build`,
-# and the schema 2 artifacts-index.json `mur install murmur/<name>@<version>` reads from
+# and the schema 1 artifacts-index.json `mur install murmur/<name>@<version>` reads from
 # the latest release.
 #
 # No artifact is named here. scripts/list-artifacts.sh enumerates them from their own
@@ -147,11 +147,11 @@ jobs:
     steps:
       # Both repositories nest under $GITHUB_WORKSPACE: actions/checkout rejects a path
       # that escapes it, so this is the sibling layout that passes its validation.
-      - name: Check out default-artifacts
+      - name: Check out murmur-artifacts
         uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-          path: default-artifacts
+          path: murmur-artifacts
 
       - name: Check out murmur at MURMUR_REV
         uses: actions/checkout@v4
@@ -191,7 +191,7 @@ jobs:
         with:
           key: wasm32-wasip2
           workspaces: |
-            default-artifacts
+            murmur-artifacts
             murmur
 
       # Pinned wasm-tools for component validation below.
@@ -201,14 +201,14 @@ jobs:
           tool: wasm-tools@1.247.0
 
       - name: Build wasm artifacts
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: bash scripts/build-wasm.sh --locked
 
       # Every built component against its category's expected world, at the exact
       # interface version the vendored WIT declares. A malformed or mis-bound
       # component fails the release here instead of shipping.
       - name: Validate components
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         run: bash scripts/validate-component.sh
 
       # The latest release's index carries every version published so far; the new
@@ -217,7 +217,9 @@ jobs:
       #   - no release exists yet, or the latest one has no artifacts-index.json (true
       #     once, for the first release after the rename): index without --previous,
       #     and say which;
-      #   - the asset exists: it is the previous index;
+      #   - the asset exists: it is the previous index. One in the earlier schema_version 2
+      #     format (true once, for the first release after the switch to schema 1) is
+      #     rewritten as schema 1 from the assets it lists, by scripts/convert-index.sh;
       #   - any other gh failure fails the job, rather than publishing an index that
       #     silently drops every earlier version.
       - name: Fetch the previous index
@@ -239,6 +241,10 @@ jobs:
             exit 0
           fi
           gh release download "$latest_tag" --repo "$GITHUB_REPOSITORY" --pattern artifacts-index.json --dir previous
+          if jq -e 'has("schema_version")' previous/artifacts-index.json > /dev/null; then
+            echo "::notice::the index on $latest_tag is in the schema_version 2 format; rewriting it as schema 1 from its release assets"
+            bash murmur-artifacts/scripts/convert-index.sh previous/artifacts-index.json -o previous/artifacts-index.json
+          fi
           echo "Previous index: artifacts-index.json from $latest_tag"
           echo "path=$GITHUB_WORKSPACE/previous/artifacts-index.json" >> "$GITHUB_OUTPUT"
 
@@ -247,13 +253,13 @@ jobs:
       # forward. Repacking it with a newer mur would change its bytes (the packed
       # built_at_level moves whenever murmur adds a WIT level) and fail the bytes gate.
       - name: Pack the versions this release adds
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         env:
           PREVIOUS: ${{ steps.previous.outputs.path }}
         run: ./scripts/package-release.sh "$GITHUB_WORKSPACE/release" ${PREVIOUS:+--previous "$PREVIOUS"}
 
       - name: Index the release and apply the bytes gate
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         env:
           PREVIOUS: ${{ steps.previous.outputs.path }}
         run: ./scripts/index-release.sh "$GITHUB_WORKSPACE/release" --release "$TAG" ${PREVIOUS:+--previous "$PREVIOUS"}
@@ -351,11 +357,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out default-artifacts
+      - name: Check out murmur-artifacts
         uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-          path: default-artifacts
+          path: murmur-artifacts
 
       - name: Fetch the release directory
         uses: actions/download-artifact@v4
@@ -377,7 +383,7 @@ jobs:
           path: mur-bin
 
       - name: Install every new version through mur
-        working-directory: default-artifacts
+        working-directory: murmur-artifacts
         env:
           MUR_BIN: ${{ github.workspace }}/mur-bin/mur
         run: |

@@ -631,7 +631,7 @@ fn s8_the_package_fallback_is_the_repo_path_as_written() {
 
 /// A repository large enough that `resolve_edges`' `UPDATE` writes a statement journal past
 /// SQLite's 64 KiB in-memory threshold. Spilled to a temp file, that journal trapped the
-/// component (`fchmod` is absent from SQLite's WASI build); the default-artifacts tree itself
+/// component (`fchmod` is absent from SQLite's WASI build); the murmur-artifacts tree itself
 /// reached it.
 #[test]
 fn s5_a_large_index_keeps_its_temporary_storage_in_memory() {
