@@ -1,7 +1,7 @@
 //! What the agent may ask this tool to do: `{"op": "push"|"fetch"|"pr_create"|"pr_view"|
-//! "pr_list"|"pr_merge"|"pr_edit", ...}`. Every op-specific field is validated here; everything about *which* repo
-//! and *whether an op is even allowed* lives in `config:` (see [`crate::config`]) and is
-//! checked by [`crate::ops`], not here.
+//! "pr_list"|"pr_merge"|"pr_edit", ...}`. Every op-specific field is validated here, and the
+//! `repo` field every op takes is read here; which repos may be named and *whether an op is
+//! even allowed* lives in `config:` (see [`crate::config`]) and is checked by [`crate::ops`].
 //!
 //! A field set to `""`, `0`, `false` or `null` counts as absent, so a model that fills every
 //! schema property on every call (OpenAI's strict function calling does) sends the same request
@@ -94,8 +94,24 @@ pub enum Input {
     PrEdit(PrEditInput),
 }
 
-/// Parse the tool input. The `Err` string is the agent-facing `invalid_input` message.
+/// One call: the repo it names, if any, and the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The `repo` field, as the caller wrote it; `None` when absent (or `""`/`null`). Which
+    /// pinned repo it resolves to is decided by [`crate::ops`].
+    pub repo: Option<String>,
+    pub input: Input,
+}
+
+/// Parse the tool input, `repo` dropped. The `Err` string is the agent-facing `invalid_input`
+/// message.
 pub fn parse_input(data: &str) -> Result<Input, String> {
+    parse_request(data).map(|request| request.input)
+}
+
+/// Parse the tool input with the `repo` field every op accepts. The `Err` string is the
+/// agent-facing `invalid_input` message.
+pub fn parse_request(data: &str) -> Result<Request, String> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
         return Err("no input; expected {\"op\": ...}".to_string());
@@ -111,7 +127,8 @@ pub fn parse_input(data: &str) -> Result<Input, String> {
         None => return Err("\"op\" is required".to_string()),
     };
     map.retain(|_, value| !is_empty_value(value));
-    match op.as_str() {
+    let repo = take_string(&mut map, "repo")?;
+    let input = match op.as_str() {
         "push" => parse_push(map).map(Input::Push),
         "fetch" => parse_fetch(map).map(Input::Fetch),
         "pr_create" => parse_pr_create(map).map(Input::PrCreate),
@@ -123,7 +140,8 @@ pub fn parse_input(data: &str) -> Result<Input, String> {
             "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, \
              got {other:?}"
         )),
-    }
+    }?;
+    Ok(Request { repo, input })
 }
 
 /// `""`, `0`, `false` or `null`: what a strict-mode caller sends for a field it is not using.
@@ -323,6 +341,37 @@ fn parse_pr_edit(mut map: Map<String, Value>) -> Result<PrEditInput, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_op_takes_an_optional_repo() {
+        let sha = "a".repeat(40);
+        for sparse in [
+            serde_json::json!({"op": "push", "head_sha": sha, "remote_branch": "feature-x"}),
+            serde_json::json!({"op": "fetch"}),
+            serde_json::json!({"op": "pr_create", "title": "t", "head": "h", "base": "main"}),
+            serde_json::json!({"op": "pr_edit", "number": 3, "title": "t"}),
+            serde_json::json!({"op": "pr_view", "number": 3}),
+            serde_json::json!({"op": "pr_list"}),
+            serde_json::json!({"op": "pr_merge", "number": 3, "expected_head_sha": sha}),
+        ] {
+            let bare = parse_request(&sparse.to_string()).unwrap();
+            assert_eq!(bare.repo, None, "{sparse}");
+            let mut named = sparse.clone();
+            named["repo"] = serde_json::json!("globex/gadgets");
+            let named = parse_request(&named.to_string()).unwrap();
+            assert_eq!(named.repo.as_deref(), Some("globex/gadgets"), "{sparse}");
+            assert_eq!(named.input, bare.input, "{sparse}");
+            let mut empty = sparse.clone();
+            empty["repo"] = serde_json::json!("");
+            assert_eq!(parse_request(&empty.to_string()).unwrap(), bare, "{sparse}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_repo_is_refused() {
+        let err = parse_input(r#"{"op":"pr_list","repo":7}"#).unwrap_err();
+        assert_eq!(err, "\"repo\" must be a string, got 7");
+    }
 
     #[test]
     fn parses_a_push() {

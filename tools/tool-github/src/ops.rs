@@ -1,17 +1,26 @@
-//! One call, end to end: validate the configuration, the input and the gateway address, send
-//! the request(s) one operation needs, and map the reply to a tool result.
+//! One call, end to end: validate the configuration, the input, the repo it names and the
+//! credential its owner uses, send the request(s) one operation needs, and map the reply to a
+//! tool result.
 //!
 //! Every check that can fail runs before the first request an operation would send from a
-//! refused call, so a refused `push`, `pr_create`, `pr_edit` or `pr_merge` sends nothing.
+//! refused call, so a refused `push`, `pr_create`, `pr_edit` or `pr_merge` sends nothing, and
+//! neither does a call refused for its repo or its credential.
+//!
+//! A call goes one of two ways ([`Route`]): through the credential gateway, which attaches the
+//! entry's token itself, or — for a repo whose owner `config.owners` maps to an environment
+//! variable — directly to `config.api_url` with that variable's token. A token read that way
+//! reaches only the direct request's header and [`redact_response`], which replaces it with
+//! [`REDACTED`] anywhere in the result.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{self, CommitIdentity, Config, MergeMethod};
+use crate::config::{self, repo_owner, CommitIdentity, Config, MergeMethod};
 use crate::git::object::ObjectKind;
 use crate::git::pack::OpenError as PackOpenError;
 use crate::git::rebuild;
@@ -45,6 +54,52 @@ pub mod kind {
     pub const TRANSPORT_ERROR: &str = "transport_error";
     pub const RESPONSE_INVALID: &str = "response_invalid";
     pub const BODY_MISMATCH: &str = "body_mismatch";
+    pub const CREDENTIAL_MISSING: &str = "credential_missing";
+}
+
+/// The longest request body a refusal record keeps, in bytes; a longer one is cut on a UTF-8
+/// character boundary at or below it.
+pub const MAX_RECORDED_BODY_BYTES: usize = 4096;
+/// Most characters a refusal record keeps from GitHub's top-level `message`, before the `…`.
+pub const MAX_GITHUB_MESSAGE_CHARS: usize = 1000;
+/// What stands in for a token value anywhere in a result.
+pub const REDACTED: &str = "[redacted]";
+/// A refusal record's `credential` for a call sent through the gateway.
+pub const GATEWAY_CREDENTIAL: &str = "gateway";
+
+/// A token value read from the environment. It has no `Display`, and its `Debug` never shows
+/// the value, so it cannot reach a message by formatting.
+pub struct Secret(String);
+
+impl Secret {
+    pub(crate) fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value, for the one header that carries it and for redaction.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Where one request goes.
+#[derive(Debug, Clone, Copy)]
+pub enum Route<'a> {
+    /// To the credential gateway (`MURMUR_GATEWAY_ENDPOINT` + path), which attaches the
+    /// entry's token. The request carries only the standard headers.
+    Gateway,
+    /// To `base_url` + path, carrying the standard headers plus the one header that holds
+    /// `secret`, already added by the caller of [`Transport::request_via`].
+    Direct {
+        base_url: &'a str,
+        secret: &'a Secret,
+    },
 }
 
 /// The largest `body_file` this tool reads, in bytes (1 MiB).
@@ -54,6 +109,7 @@ pub const MAX_BODY_FILE_BYTES: u64 = 1024 * 1024;
 /// tests implement it with a recording fake — which is what lets a host-level test assert on
 /// the standard headers below, not just the wasm-component-level ones.
 pub trait Transport {
+    /// Send one request through the credential gateway.
     fn request(
         &mut self,
         method: &str,
@@ -61,6 +117,24 @@ pub trait Transport {
         headers: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<HttpReply, String>;
+
+    /// Send one request by `route`. `headers` is complete: on [`Route::Direct`] it already
+    /// holds the token header. The default sends a [`Route::Gateway`] request with
+    /// [`Transport::request`] and refuses a direct one, so a transport that only knows the
+    /// gateway never sends a token anywhere.
+    fn request_via(
+        &mut self,
+        route: &Route<'_>,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<HttpReply, String> {
+        match route {
+            Route::Gateway => self.request(method, path, headers, body),
+            Route::Direct { .. } => Err("this transport sends only to the gateway".to_string()),
+        }
+    }
 }
 
 /// Standard headers on every request this tool sends, whatever the operation. `body_len` is
@@ -108,16 +182,37 @@ pub struct Response {
     pub metadata: Vec<(String, String)>,
 }
 
-/// Run one call. `gateway_endpoint` is `MURMUR_GATEWAY_ENDPOINT` and `config_json` is
-/// `MURMUR_ARTIFACT_CONFIG`, each `None` when the runtime did not set it. `repo_root` is the
-/// tool's work folder: it resolves `push` and `fetch`'s `repo_path` and `pr_create` and
-/// `pr_edit`'s `body_file`.
+/// Run one call with no environment to read: [`run_with_env`] with a lookup that finds no
+/// variable, so an owner `config.owners` maps is always `credential_missing`.
 pub fn run(
     gateway_endpoint: Option<&str>,
     config_json: Option<&str>,
     data: &str,
     transport: &mut dyn Transport,
     repo_root: &Path,
+) -> Response {
+    run_with_env(
+        gateway_endpoint,
+        config_json,
+        data,
+        transport,
+        repo_root,
+        &|_| None,
+    )
+}
+
+/// Run one call. `gateway_endpoint` is `MURMUR_GATEWAY_ENDPOINT` and `config_json` is
+/// `MURMUR_ARTIFACT_CONFIG`, each `None` when the runtime did not set it. `repo_root` is the
+/// tool's work folder: it resolves `push` and `fetch`'s `repo_path` and `pr_create` and
+/// `pr_edit`'s `body_file`. `env` looks up an environment variable; it is called only for the
+/// variable `config.owners` maps to the call's owner, at most once per call.
+pub fn run_with_env(
+    gateway_endpoint: Option<&str>,
+    config_json: Option<&str>,
+    data: &str,
+    transport: &mut dyn Transport,
+    repo_root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Response {
     let config = match config_json {
         Some(text) => match config::parse_config(text) {
@@ -135,57 +230,206 @@ pub fn run(
         }
     };
 
-    let op = match input::parse_input(data) {
-        Ok(op) => op,
+    let request = match input::parse_request(data) {
+        Ok(request) => request,
         Err(message) => return failure(kind::INVALID_INPUT, message, Map::new()),
     };
+    let repo = match resolve_repo(&config, request.repo.as_deref()) {
+        Ok(repo) => repo,
+        Err(response) => return response,
+    };
 
-    if !matches!(gateway_endpoint.map(str::trim), Some(endpoint) if endpoint.starts_with("http://") || endpoint.starts_with("https://"))
-    {
-        return failure(kind::GATEWAY_MISSING, gateway_missing_message(), Map::new());
-    }
+    let owner = repo_owner(repo);
+    let gateway_bound = matches!(gateway_endpoint.map(str::trim), Some(endpoint) if endpoint.starts_with("http://") || endpoint.starts_with("https://"));
+    let direct = match config.owner_credential(owner) {
+        Some(mapping) => match env(&mapping.variable) {
+            Some(value) if !value.trim().is_empty() => {
+                Some((Secret::new(value.trim()), mapping.variable.as_str()))
+            }
+            _ => {
+                return failure(
+                    kind::CREDENTIAL_MISSING,
+                    variable_missing_message(owner, &mapping.variable),
+                    Map::new(),
+                )
+            }
+        },
+        None if gateway_bound => None,
+        None if config.owners.is_empty() => {
+            return failure(kind::GATEWAY_MISSING, gateway_missing_message(), Map::new())
+        }
+        None => {
+            return failure(
+                kind::CREDENTIAL_MISSING,
+                no_credential_message(owner),
+                Map::new(),
+            )
+        }
+    };
+    let (route, credential) = match &direct {
+        Some((secret, variable)) => (
+            Route::Direct {
+                base_url: &config.api_url,
+                secret,
+            },
+            *variable,
+        ),
+        None => (Route::Gateway, GATEWAY_CREDENTIAL),
+    };
 
-    match run_inner(&config, op, transport, repo_root) {
+    let mut link = Link {
+        transport,
+        route,
+        credential,
+    };
+    let response = match run_inner(&config, repo, request.input, &mut link, repo_root) {
         Ok(response) => response,
         Err(response) => response,
+    };
+    match route {
+        Route::Direct { secret, .. } => redact_response(response, secret.expose()),
+        Route::Gateway => response,
     }
+}
+
+/// The pinned repo a call is for, in the pinned spelling: the one named by `asked`
+/// (case-insensitively), or the only one pinned when `asked` is `None`.
+fn resolve_repo<'c>(config: &'c Config, asked: Option<&str>) -> Result<&'c str, Response> {
+    let pinned = || config.repos.join(", ");
+    match (asked, config.repos.as_slice()) {
+        (None, [only]) => Ok(only),
+        (None, many) => Err(failure(
+            kind::INVALID_INPUT,
+            format!(
+                "\"repo\" is required: this tool's config: pins {} repos ({}); name the one \
+                 this call is for as owner/name",
+                many.len(),
+                pinned()
+            ),
+            Map::new(),
+        )),
+        (Some(asked), _) => config.pinned_repo(asked).ok_or_else(|| {
+            failure(
+                kind::REPO_NOT_ALLOWED,
+                format!(
+                    "repo '{asked}' is not pinned by this tool's config:; this tool's entry may \
+                     only touch {}",
+                    pinned()
+                ),
+                Map::new(),
+            )
+        }),
+    }
+}
+
+fn variable_missing_message(owner: &str, variable: &str) -> String {
+    format!(
+        "owner '{owner}' uses the token in the environment variable {variable}, which is unset \
+         or empty in this tool's environment; list {variable} in the capsule's \
+         capabilities.env.allow and set it in the environment mur run starts from"
+    )
+}
+
+fn no_credential_message(owner: &str) -> String {
+    format!(
+        "owner '{owner}' has no credential: this tool's config: maps no variable to it under \
+         owners, and the entry binds no gateway; add owners: {{{owner}: <VARIABLE>}} to config: \
+         (and list the variable in the capsule's capabilities.env.allow), or bind gateway: \
+         {{endpoint: {}, api_key: {}}} on the tool-github entry",
+        crate::SUGGESTED_ENDPOINT,
+        crate::SUGGESTED_KEY_REFERENCE
+    )
 }
 
 fn run_inner(
     config: &Config,
+    repo: &str,
     op: Input,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
     match op {
-        Input::Push(input) => push(config, input, transport, repo_root),
-        Input::Fetch(input) => fetch(config, input, transport, repo_root),
-        Input::PrCreate(input) => pr_create(config, input, transport, repo_root),
-        Input::PrEdit(input) => pr_edit(config, input, transport, repo_root),
-        Input::PrView(input) => pr_view(config, input, transport),
-        Input::PrList(input) => pr_list(config, input, transport),
-        Input::PrMerge(input) => pr_merge(config, input, transport),
+        Input::Push(input) => push(config, repo, input, transport, repo_root),
+        Input::Fetch(input) => fetch(repo, input, transport, repo_root),
+        Input::PrCreate(input) => pr_create(config, repo, input, transport, repo_root),
+        Input::PrEdit(input) => pr_edit(config, repo, input, transport, repo_root),
+        Input::PrView(input) => pr_view(repo, input, transport),
+        Input::PrList(input) => pr_list(repo, input, transport),
+        Input::PrMerge(input) => pr_merge(config, repo, input, transport),
     }
 }
 
-/// Send one request and return its parsed JSON body, or a ready-made failure [`Response`].
+/// The transport and the route every request of one call takes, with the credential name its
+/// refusal records carry.
+struct Link<'a> {
+    transport: &'a mut dyn Transport,
+    route: Route<'a>,
+    /// [`GATEWAY_CREDENTIAL`], or the name of the variable the direct route's token came from.
+    credential: &'a str,
+}
+
+impl Link<'_> {
+    /// `text` with the direct route's token replaced by [`REDACTED`].
+    fn redact(&self, text: String) -> String {
+        match self.route {
+            Route::Direct { secret, .. } if text.contains(secret.expose()) => {
+                text.replace(secret.expose(), REDACTED)
+            }
+            _ => text,
+        }
+    }
+}
+
+/// What one request sent, as a refusal record describes it. Never a header.
+struct Sent {
+    method: String,
+    /// The path and query, starting with `/`, without the gateway address or `api_url`.
+    path: String,
+    credential: String,
+    /// The body text sent, with the direct route's token redacted.
+    body_text: Option<String>,
+    /// The body's full length as sent, `0` with none.
+    body_bytes: usize,
+}
+
+/// A response that reached this tool, with the request it answers.
+struct Reply {
+    status: u16,
+    /// The parsed body; `null` when it was empty. On a status of 400 or more the direct
+    /// route's token is already redacted from every string in it.
+    body: Value,
+    sent: Sent,
+}
+
+/// Send one request and return its reply, or a ready-made failure [`Response`].
 fn send(
-    transport: &mut dyn Transport,
+    link: &mut Link<'_>,
     method: &str,
     path: &str,
     body: Option<&Value>,
-) -> Result<(u16, Value), Response> {
+) -> Result<Reply, Response> {
     let body_text = body.map(|value| value.to_string());
-    let headers = standard_headers(body_text.as_ref().map(String::len));
-    let reply = transport
-        .request(method, path, &headers, body)
+    let mut headers = standard_headers(body_text.as_ref().map(String::len));
+    if let Route::Direct { secret, .. } = link.route {
+        headers.push(crate::authorization_header(secret));
+    }
+    let reply = link
+        .transport
+        .request_via(&link.route, method, path, &headers, body)
         .map_err(|e| {
             failure(
                 kind::TRANSPORT_ERROR,
-                format!("the request to the credential gateway failed: {e}"),
+                transport_error_message(&link.route, &e),
                 Map::new(),
             )
         })?;
+    let sent = Sent {
+        method: method.to_string(),
+        path: path.to_string(),
+        credential: link.credential.to_string(),
+        body_bytes: body_text.as_ref().map_or(0, String::len),
+        body_text: body_text.map(|text| link.redact(text)),
+    };
 
     if (300..400).contains(&reply.status) {
         let location = reply
@@ -203,18 +447,167 @@ fn send(
         ));
     }
 
-    let parsed: Value = if reply.body.is_empty() {
+    let mut parsed: Value = if reply.body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&reply.body).map_err(|e| {
-            failure(
-                kind::RESPONSE_INVALID,
-                format!("GitHub's response is not valid JSON: {e}"),
-                Map::new(),
-            )
-        })?
+        match serde_json::from_slice(&reply.body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let invalid = failure(
+                    kind::RESPONSE_INVALID,
+                    format!("GitHub's response is not valid JSON: {e}"),
+                    Map::new(),
+                );
+                if reply.status < 400 {
+                    return Err(invalid);
+                }
+                let refused = Reply {
+                    status: reply.status,
+                    body: Value::Null,
+                    sent,
+                };
+                return Err(with_record(invalid, &refused));
+            }
+        }
     };
-    Ok((reply.status, parsed))
+    if reply.status >= 400 {
+        if let Route::Direct { secret, .. } = link.route {
+            redact_value(&mut parsed, secret.expose());
+        }
+    }
+    Ok(Reply {
+        status: reply.status,
+        body: parsed,
+        sent,
+    })
+}
+
+fn transport_error_message(route: &Route<'_>, error: &str) -> String {
+    match route {
+        Route::Gateway => format!("the request to the credential gateway failed: {error}"),
+        Route::Direct { base_url, .. } => format!(
+            "the direct request to api_url {base_url} failed: {error}; murmur refuses a direct \
+             request the entry does not allow before it connects, so check this tool's api_url \
+             and that the entry's capabilities.network.allow (and the capsule's) reaches its host"
+        ),
+    }
+}
+
+/// The failure for a GitHub refusal, carrying the record of the request it answers.
+fn refusal(reply: &Reply) -> Response {
+    with_record(upstream_error(reply.status, &reply.body), reply)
+}
+
+/// [`refusal`] with `hint` appended to its message and summary.
+fn refusal_with_hint(reply: &Reply, hint: &str) -> Response {
+    with_record(
+        upstream_error_with_hint(reply.status, &reply.body, hint),
+        reply,
+    )
+}
+
+/// `response` with `data.request`: the record of the request `reply` answers. Taking the reply
+/// rather than "the last request sent" is what ties the record to the response the failure
+/// reports.
+fn with_record(response: Response, reply: &Reply) -> Response {
+    with_data(response, "request", request_record(reply))
+}
+
+/// `{method, path, credential, status, github_message, errors?, errors_omitted?, body,
+/// body_bytes, body_truncated}` for a refused request. No header, no token, no address.
+fn request_record(reply: &Reply) -> Value {
+    let sent = &reply.sent;
+    let message = reply
+        .body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(|message| clip_chars(message, MAX_GITHUB_MESSAGE_CHARS));
+    let mut record = Map::new();
+    record.insert("method".to_string(), json!(sent.method));
+    record.insert("path".to_string(), json!(sent.path));
+    record.insert("credential".to_string(), json!(sent.credential));
+    record.insert("status".to_string(), json!(reply.status));
+    record.insert("github_message".to_string(), json!(message));
+    let (entries, omitted, _) = github_errors(&reply.body);
+    if !entries.is_empty() {
+        if omitted > 0 {
+            record.insert("errors_omitted".to_string(), json!(omitted));
+        }
+        record.insert("errors".to_string(), Value::Array(entries));
+    }
+    let (body, truncated) = match &sent.body_text {
+        Some(text) => {
+            let kept = cut_at_char_boundary(text, MAX_RECORDED_BODY_BYTES);
+            (json!(kept), kept.len() < text.len())
+        }
+        None => (Value::Null, false),
+    };
+    record.insert("body".to_string(), body);
+    record.insert("body_bytes".to_string(), json!(sent.body_bytes));
+    record.insert("body_truncated".to_string(), json!(truncated));
+    Value::Object(record)
+}
+
+/// The longest prefix of `text` at most `max_bytes` long that ends on a character boundary.
+fn cut_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Every string in `value` (object keys included) with `secret` replaced by [`REDACTED`].
+/// Returns whether anything changed.
+fn redact_value(value: &mut Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) if text.contains(secret) => {
+            *text = text.replace(secret, REDACTED);
+            true
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, item| redact_value(item, secret) | changed),
+        Value::Object(map) => {
+            let mut changed = false;
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                changed |= redact_value(&mut item, secret);
+                let key = if key.contains(secret) {
+                    changed = true;
+                    key.replace(secret, REDACTED)
+                } else {
+                    key
+                };
+                map.insert(key, item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// `response` with `secret` replaced by [`REDACTED`] in its summary, its data (every string in
+/// the JSON, then the text itself) and every metadata key and value.
+fn redact_response(mut response: Response, secret: &str) -> Response {
+    if secret.is_empty() {
+        return response;
+    }
+    response.summary = response.summary.replace(secret, REDACTED);
+    if let Ok(mut data) = serde_json::from_str::<Value>(&response.data) {
+        if redact_value(&mut data, secret) {
+            response.data = data.to_string();
+        }
+    }
+    response.data = response.data.replace(secret, REDACTED);
+    for (key, value) in &mut response.metadata {
+        *key = key.replace(secret, REDACTED);
+        *value = value.replace(secret, REDACTED);
+    }
+    response
 }
 
 fn upstream_error(status: u16, body: &Value) -> Response {
@@ -319,7 +712,12 @@ fn render_github_error(kept: &Map<String, Value>) -> String {
 
 /// `text` cut to [`MAX_GITHUB_ERROR_CHARS`] characters, with `…` appended when it was cut.
 fn clip(text: &str) -> String {
-    match text.char_indices().nth(MAX_GITHUB_ERROR_CHARS) {
+    clip_chars(text, MAX_GITHUB_ERROR_CHARS)
+}
+
+/// `text` cut to `max` characters, with `…` appended when it was cut.
+fn clip_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
     }
@@ -342,8 +740,9 @@ fn upstream_kind(status: u16, message: &str) -> &'static str {
 
 fn push(
     config: &Config,
+    repo: &str,
     input: PushInput,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
     let git_dir = local_git_dir(repo_root, &input.repo_path)?;
@@ -351,11 +750,12 @@ fn push(
     // from disk, and every object the walk below needs is served from this same store.
     let store = ObjectStore::open(&git_dir).map_err(store_open_error_response)?;
 
-    let (status, repo_body) = send(transport, "GET", &github::get_repo_path(&config.repo), None)?;
+    let reply = send(transport, "GET", &github::get_repo_path(repo), None)?;
+    let (status, repo_body) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &repo_body));
+        return Err(refusal(&reply));
     }
-    let default_branch = github::default_branch(&repo_body)
+    let default_branch = github::default_branch(repo_body)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
 
     if input.remote_branch == default_branch && !config.allow_push_default_branch {
@@ -381,29 +781,25 @@ fn push(
     }
     let effective_force = input.force && config.allow_force_push;
 
-    let ref_path = github::get_ref_path(&config.repo, &input.remote_branch);
-    let (status, ref_body) = send(transport, "GET", &ref_path, None)?;
+    let ref_path = github::get_ref_path(repo, &input.remote_branch);
+    let reply = send(transport, "GET", &ref_path, None)?;
+    let (status, ref_body) = (reply.status, &reply.body);
     let remote_sha = match status {
         200 => Some(
-            github::ref_sha(&ref_body)
+            github::ref_sha(ref_body)
                 .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?,
         ),
         404 => None,
-        other => return Err(upstream_error(other, &ref_body)),
+        _ => return Err(refusal(&reply)),
     };
     let created = remote_sha.is_none();
 
     let mut on_remote = |sha: &str| -> Result<bool, Response> {
-        let (status, body) = send(
-            transport,
-            "GET",
-            &github::get_commit_path(&config.repo, sha),
-            None,
-        )?;
-        match status {
+        let reply = send(transport, "GET", &github::get_commit_path(repo, sha), None)?;
+        match reply.status {
             200 => Ok(true),
             404 => Ok(false),
-            other => Err(upstream_error(other, &body)),
+            _ => Err(refusal(&reply)),
         }
     };
     let plan = walk::plan_push(
@@ -416,50 +812,53 @@ fn push(
 
     for blob in &plan.blobs {
         let body = github::create_blob_body(&blob.content);
-        let (status, response) = send(
+        let reply = send(
             transport,
             "POST",
-            &github::create_blob_path(&config.repo),
+            &github::create_blob_path(repo),
             Some(&body),
         )?;
+        let (status, response) = (reply.status, &reply.body);
         if status != 201 {
-            return Err(upstream_error(status, &response));
+            return Err(refusal(&reply));
         }
-        verify_sha(&response, &blob.sha)?;
+        verify_sha(response, &blob.sha)?;
     }
     for tree in &plan.trees {
         let body = github::create_tree_body(&tree.entries);
-        let (status, response) = send(
+        let reply = send(
             transport,
             "POST",
-            &github::create_tree_path(&config.repo),
+            &github::create_tree_path(repo),
             Some(&body),
         )?;
+        let (status, response) = (reply.status, &reply.body);
         if status != 201 {
-            return Err(upstream_error(status, &response));
+            return Err(refusal(&reply));
         }
-        verify_sha(&response, &tree.sha)?;
+        verify_sha(response, &tree.sha)?;
     }
     for commit in &plan.commits {
         let body = github::create_commit_body(&commit.commit);
-        let (status, response) = send(
+        let reply = send(
             transport,
             "POST",
-            &github::create_commit_path(&config.repo),
+            &github::create_commit_path(repo),
             Some(&body),
         )?;
+        let (status, response) = (reply.status, &reply.body);
         if status != 201 {
-            return Err(upstream_error(status, &response));
+            return Err(refusal(&reply));
         }
-        verify_sha(&response, &commit.sha)?;
+        verify_sha(response, &commit.sha)?;
     }
 
-    let (status, response) = if created {
+    let reply = if created {
         let body = github::create_ref_body(&input.remote_branch, &input.head_sha);
         send(
             transport,
             "POST",
-            &github::create_ref_path(&config.repo),
+            &github::create_ref_path(repo),
             Some(&body),
         )?
     } else {
@@ -467,20 +866,24 @@ fn push(
         send(
             transport,
             "PATCH",
-            &github::update_ref_path(&config.repo, &input.remote_branch),
+            &github::update_ref_path(repo, &input.remote_branch),
             Some(&body),
         )?
     };
+    let status = reply.status;
     if status == 409 || status == 422 {
-        return Err(failure(
-            kind::CONFLICT,
-            "GitHub refused the ref update as a non-fast-forward; the remote branch moved"
-                .to_string(),
-            Map::new(),
+        return Err(with_record(
+            failure(
+                kind::CONFLICT,
+                "GitHub refused the ref update as a non-fast-forward; the remote branch moved"
+                    .to_string(),
+                Map::new(),
+            ),
+            &reply,
         ));
     }
     if !(200..300).contains(&status) {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
 
     let mut data = Map::new();
@@ -494,7 +897,7 @@ fn push(
         summary: format!(
             "pushed {} object(s) to {}:{}",
             plan.object_count(),
-            config.repo,
+            repo,
             input.remote_branch
         ),
         data: Value::Object(data).to_string(),
@@ -502,7 +905,7 @@ fn push(
             ("state_effect".to_string(), "mutate".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:branch:{}", config.repo, input.remote_branch),
+                format!("github:{}:branch:{}", repo, input.remote_branch),
             ),
         ],
     })
@@ -620,7 +1023,7 @@ const MAX_FETCH_COMMITS: usize = 10_000;
 /// Objects a fetch has rebuilt and verified, in the order they are written: every tree and blob
 /// before the commits, and the remote-tracking ref only after all of them.
 struct Fetched<'a> {
-    config: &'a Config,
+    repo: &'a str,
     store: ObjectStore<'a>,
     seen: HashSet<String>,
     contents: Vec<(ObjectKind, String, Vec<u8>)>,
@@ -647,7 +1050,7 @@ impl Fetched<'_> {
     fn commits_from(
         &mut self,
         tip: &str,
-        transport: &mut dyn Transport,
+        transport: &mut Link<'_>,
     ) -> Result<Vec<String>, Response> {
         let mut trees = Vec::new();
         let mut frontier = vec![tip.to_string()];
@@ -655,19 +1058,20 @@ impl Fetched<'_> {
             if self.seen.contains(&sha) || self.is_local(&sha)? {
                 continue;
             }
-            let body = github::commit_history_body(&self.config.repo, &sha);
-            let (status, response) = send(transport, "POST", github::GRAPHQL_PATH, Some(&body))?;
+            let body = github::commit_history_body(self.repo, &sha);
+            let reply = send(transport, "POST", github::GRAPHQL_PATH, Some(&body))?;
+            let (status, response) = (reply.status, &reply.body);
             if status != 200 {
-                return Err(upstream_error(status, &response));
+                return Err(refusal(&reply));
             }
-            if let Some(message) = github::graphql_errors(&response) {
+            if let Some(message) = github::graphql_errors(response) {
                 return Err(failure(
                     kind::UPSTREAM_ERROR,
                     format!("GitHub's GraphQL API answered: {message}"),
                     Map::new(),
                 ));
             }
-            let history = github::parse_commit_history(&response).map_err(response_invalid)?;
+            let history = github::parse_commit_history(response).map_err(response_invalid)?;
             if !history.iter().any(|commit| commit.sha == sha) {
                 return Err(response_invalid(format!(
                     "GitHub's history for {sha} does not include it"
@@ -699,16 +1103,17 @@ impl Fetched<'_> {
 
     /// `sha` and everything under it that the local repository lacks. Gitlinks name commits in
     /// another repository and are not followed.
-    fn tree(&mut self, sha: &str, transport: &mut dyn Transport) -> Result<(), Response> {
+    fn tree(&mut self, sha: &str, transport: &mut Link<'_>) -> Result<(), Response> {
         if !self.seen.insert(sha.to_string()) || self.is_local(sha)? {
             return Ok(());
         }
-        let path = github::get_tree_path(&self.config.repo, sha);
-        let (status, response) = send(transport, "GET", &path, None)?;
+        let path = github::get_tree_path(self.repo, sha);
+        let reply = send(transport, "GET", &path, None)?;
+        let (status, response) = (reply.status, &reply.body);
         if status != 200 {
-            return Err(upstream_error(status, &response));
+            return Err(refusal(&reply));
         }
-        let entries = github::parse_tree_response(&response).map_err(response_invalid)?;
+        let entries = github::parse_tree_response(response).map_err(response_invalid)?;
         let content = rebuild::encode_tree(&entries).map_err(response_invalid)?;
         let content =
             rebuild::verified(ObjectKind::Tree, sha, content).map_err(response_invalid)?;
@@ -724,16 +1129,17 @@ impl Fetched<'_> {
         Ok(())
     }
 
-    fn blob(&mut self, sha: &str, transport: &mut dyn Transport) -> Result<(), Response> {
+    fn blob(&mut self, sha: &str, transport: &mut Link<'_>) -> Result<(), Response> {
         if !self.seen.insert(sha.to_string()) || self.is_local(sha)? {
             return Ok(());
         }
-        let path = github::get_blob_path(&self.config.repo, sha);
-        let (status, response) = send(transport, "GET", &path, None)?;
+        let path = github::get_blob_path(self.repo, sha);
+        let reply = send(transport, "GET", &path, None)?;
+        let (status, response) = (reply.status, &reply.body);
         if status != 200 {
-            return Err(upstream_error(status, &response));
+            return Err(refusal(&reply));
         }
-        let content = github::parse_blob_response(&response).map_err(response_invalid)?;
+        let content = github::parse_blob_response(response).map_err(response_invalid)?;
         let content =
             rebuild::verified(ObjectKind::Blob, sha, content).map_err(response_invalid)?;
         self.contents
@@ -743,9 +1149,9 @@ impl Fetched<'_> {
 }
 
 fn fetch(
-    config: &Config,
+    repo: &str,
     input: FetchInput,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
     let git_dir = local_git_dir(repo_root, &input.repo_path)?;
@@ -754,12 +1160,12 @@ fn fetch(
     let branch = match input.branch {
         Some(branch) => branch,
         None => {
-            let (status, repo_body) =
-                send(transport, "GET", &github::get_repo_path(&config.repo), None)?;
+            let reply = send(transport, "GET", &github::get_repo_path(repo), None)?;
+            let (status, repo_body) = (reply.status, &reply.body);
             if status != 200 {
-                return Err(upstream_error(status, &repo_body));
+                return Err(refusal(&reply));
             }
-            let branch = github::default_branch(&repo_body).map_err(response_invalid)?;
+            let branch = github::default_branch(repo_body).map_err(response_invalid)?;
             if !input::is_valid_ref_name(&branch) {
                 return Err(response_invalid(format!(
                     "GitHub's default branch {branch:?} is not a valid ref name"
@@ -769,26 +1175,25 @@ fn fetch(
         }
     };
 
-    let (status, ref_body) = send(
-        transport,
-        "GET",
-        &github::get_ref_path(&config.repo, &branch),
-        None,
-    )?;
+    let reply = send(transport, "GET", &github::get_ref_path(repo, &branch), None)?;
+    let (status, ref_body) = (reply.status, &reply.body);
     let tip = match status {
-        200 => github::ref_sha(&ref_body).map_err(response_invalid)?,
+        200 => github::ref_sha(ref_body).map_err(response_invalid)?,
         404 => {
-            return Err(failure(
-                kind::NOT_FOUND,
-                format!("{} has no branch '{branch}'", config.repo),
-                Map::new(),
+            return Err(with_record(
+                failure(
+                    kind::NOT_FOUND,
+                    format!("{} has no branch '{branch}'", repo),
+                    Map::new(),
+                ),
+                &reply,
             ))
         }
-        other => return Err(upstream_error(other, &ref_body)),
+        _ => return Err(refusal(&reply)),
     };
 
     let mut fetched = Fetched {
-        config,
+        repo,
         store,
         seen: HashSet::new(),
         contents: Vec::new(),
@@ -860,7 +1265,7 @@ fn fetch(
             ("state_effect".to_string(), "read".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:branch:{branch}", config.repo),
+                format!("github:{}:branch:{branch}", repo),
             ),
         ],
     })
@@ -875,10 +1280,6 @@ fn short(sha: &str) -> &str {
 }
 
 // ── pull requests ────────────────────────────────────────────────────────────
-
-fn repo_owner(repo: &str) -> &str {
-    repo.split('/').next().unwrap_or_default()
-}
 
 /// The text of a pull request body, and the `body_file` path it was read from (`None` for an
 /// inline `body`). A file is read here, so before the op's first request.
@@ -996,18 +1397,19 @@ fn body_file_summary(body_file: &str, sent: &str) -> String {
 
 fn pr_create(
     config: &Config,
+    repo: &str,
     input: PrCreateInput,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
     if let Some((owner, _)) = input.head.split_once(':') {
-        if owner != repo_owner(&config.repo) {
+        if owner != repo_owner(repo) {
             return Err(failure(
                 kind::REPO_NOT_ALLOWED,
                 format!(
                     "head '{}' names a fork outside the pinned repo {}; this tool's entry may \
                      only touch {}",
-                    input.head, config.repo, config.repo
+                    input.head, repo, repo
                 ),
                 Map::new(),
             ));
@@ -1024,16 +1426,17 @@ fn pr_create(
         &input.base,
         input.draft,
     );
-    let (status, response) = send(
+    let reply = send(
         transport,
         "POST",
-        &github::create_pr_path(&config.repo),
+        &github::create_pr_path(repo),
         Some(&request_body),
     )?;
+    let (status, response) = (reply.status, &reply.body);
     if status != 201 {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
-    let pr = github::parse_pull_request(&response)
+    let pr = github::parse_pull_request(response)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
 
     let mut data = Map::new();
@@ -1041,7 +1444,7 @@ fn pr_create(
     data.insert("number".to_string(), json!(pr.number));
     data.insert("url".to_string(), json!(pr.url));
     data.insert("head_sha".to_string(), json!(pr.head_sha));
-    let mut summary = format!("opened PR #{} on {}", pr.number, config.repo);
+    let mut summary = format!("opened PR #{} on {}", pr.number, repo);
     if let (Some(path), Some(sent)) = (body_file.as_deref(), body.as_deref()) {
         verify_body(&pr, sent, path)?;
         insert_body_file_keys(&mut data, path, sent);
@@ -1055,7 +1458,7 @@ fn pr_create(
             ("state_effect".to_string(), "mutate".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:pr:{}", config.repo, pr.number),
+                format!("github:{}:pr:{}", repo, pr.number),
             ),
         ],
     })
@@ -1064,8 +1467,9 @@ fn pr_create(
 /// Change an open or closed PR's title, body or both with one `PATCH`.
 fn pr_edit(
     config: &Config,
+    repo: &str,
     input: PrEditInput,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
     let (text, body_file) = resolve_body(input.body, repo_root)?;
@@ -1074,16 +1478,17 @@ fn pr_edit(
         .and_then(|text| crate::footer::apply(Some(text), config.pr_footer.as_deref()));
 
     let request_body = github::edit_pr_body(input.title.as_deref(), body.as_deref());
-    let (status, response) = send(
+    let reply = send(
         transport,
         "PATCH",
-        &github::get_pr_path(&config.repo, input.number),
+        &github::get_pr_path(repo, input.number),
         Some(&request_body),
     )?;
+    let (status, response) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
-    let pr = github::parse_pull_request(&response)
+    let pr = github::parse_pull_request(response)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
 
     let mut data = Map::new();
@@ -1110,7 +1515,7 @@ fn pr_edit(
         summary: format!(
             "edited PR #{} on {}: {}",
             pr.number,
-            config.repo,
+            repo,
             changed.join(", ")
         ),
         data: Value::Object(data).to_string(),
@@ -1118,7 +1523,7 @@ fn pr_edit(
             ("state_effect".to_string(), "mutate".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:pr:{}", config.repo, pr.number),
+                format!("github:{}:pr:{}", repo, pr.number),
             ),
         ],
     })
@@ -1132,27 +1537,24 @@ const CHECKS_NEED: &str = "Checks: read";
 /// `pr_view`: the pull request, then its reviews, then its head commit's check runs. Only the
 /// pull request is essential; a reviews or check-runs request that fails for any reason leaves
 /// that field `null` and adds an entry to `missing` (see [`optional_get`]).
-fn pr_view(
-    config: &Config,
-    input: PrViewInput,
-    transport: &mut dyn Transport,
-) -> Result<Response, Response> {
-    let (status, response) = send(
+fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<Response, Response> {
+    let reply = send(
         transport,
         "GET",
-        &github::get_pr_path(&config.repo, input.number),
+        &github::get_pr_path(repo, input.number),
         None,
     )?;
+    let (status, response) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
-    let pr = github::parse_pull_request(&response)
+    let pr = github::parse_pull_request(response)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
 
     let mut missing = Vec::new();
     let reviews = optional_get(
         transport,
-        &github::reviews_path(&config.repo, input.number),
+        &github::reviews_path(repo, input.number),
         "reviews",
         REVIEWS_NEED,
         &mut missing,
@@ -1176,7 +1578,7 @@ fn pr_view(
 
     let checks = optional_get(
         transport,
-        &github::check_runs_path(&config.repo, &pr.head_sha),
+        &github::check_runs_path(repo, &pr.head_sha),
         "checks",
         CHECKS_NEED,
         &mut missing,
@@ -1230,7 +1632,7 @@ fn pr_view(
             ("state_effect".to_string(), "read".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:pr:{}", config.repo, pr.number),
+                format!("github:{}:pr:{}", repo, pr.number),
             ),
         ],
     })
@@ -1243,15 +1645,15 @@ fn pr_view(
 /// transport error, redirect or unparsable body from [`send`], else [`upstream_error`]. GitHub's
 /// `errors` list stays rendered inside `message` and is not copied into the entry.
 fn optional_get(
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
     path: &str,
     field: &str,
     needs: &str,
     missing: &mut Vec<Value>,
 ) -> Option<Value> {
     let failed = match send(transport, "GET", path, None) {
-        Ok((200, body)) => return Some(body),
-        Ok((status, body)) => upstream_error(status, &body),
+        Ok(reply) if reply.status == 200 => return Some(reply.body),
+        Ok(reply) => upstream_error(reply.status, &reply.body),
         Err(failed) => failed,
     };
     let failed: Value = serde_json::from_str(&failed.data).unwrap_or(Value::Null);
@@ -1278,20 +1680,17 @@ fn missing_summary(entry: &Value) -> String {
     format!("{} ({cause}, needs {})", text("field"), text("needs"))
 }
 
-fn pr_list(
-    config: &Config,
-    input: PrListInput,
-    transport: &mut dyn Transport,
-) -> Result<Response, Response> {
+fn pr_list(repo: &str, input: PrListInput, transport: &mut Link<'_>) -> Result<Response, Response> {
     let path = github::list_prs_path(
-        &config.repo,
+        repo,
         input.state.as_deref(),
         input.head.as_deref(),
         input.base.as_deref(),
     );
-    let (status, response) = send(transport, "GET", &path, None)?;
+    let reply = send(transport, "GET", &path, None)?;
+    let (status, response) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
     let prs: Vec<Value> = response
         .as_array()
@@ -1315,22 +1714,20 @@ fn pr_list(
     data.insert("prs".to_string(), json!(prs));
     Ok(Response {
         status: OpStatus::Passed,
-        summary: format!("{} pull request(s) on {}", prs.len(), config.repo),
+        summary: format!("{} pull request(s) on {}", prs.len(), repo),
         data: Value::Object(data).to_string(),
         metadata: vec![
             ("state_effect".to_string(), "read".to_string()),
-            (
-                "resource_id".to_string(),
-                format!("github:{}:pulls", config.repo),
-            ),
+            ("resource_id".to_string(), format!("github:{}:pulls", repo)),
         ],
     })
 }
 
 fn pr_merge(
     config: &Config,
+    repo: &str,
     input: PrMergeInput,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
 ) -> Result<Response, Response> {
     if !config.allow_merge {
         return Err(failure(
@@ -1366,21 +1763,22 @@ fn pr_merge(
         ));
     }
 
-    let (status, pr_body) = send(
+    let reply = send(
         transport,
         "GET",
-        &github::get_pr_path(&config.repo, input.number),
+        &github::get_pr_path(repo, input.number),
         None,
     )?;
+    let (status, pr_body) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &pr_body));
+        return Err(refusal(&reply));
     }
-    let pr = github::parse_pull_request(&pr_body)
+    let pr = github::parse_pull_request(pr_body)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
 
     if let Some(identity) = &config.commit_identity {
         if method != MergeMethod::Rebase {
-            return merge_as_identity(config, identity, method, &input, &pr, transport);
+            return merge_as_identity(config, repo, identity, method, &input, &pr, transport);
         }
     }
 
@@ -1398,28 +1796,35 @@ fn pr_merge(
         None,
         composed.commit_message.as_deref(),
     );
-    let (status, response) = send(
+    let reply = send(
         transport,
         "PUT",
-        &github::merge_pr_path(&config.repo, input.number),
+        &github::merge_pr_path(repo, input.number),
         Some(&merge_body),
     )?;
+    let (status, response) = (reply.status, &reply.body);
     if status == 409 {
-        return Err(failure(
-            kind::HEAD_MOVED,
-            "the pull request's head moved since it was read; refresh and retry".to_string(),
-            Map::new(),
+        return Err(with_record(
+            failure(
+                kind::HEAD_MOVED,
+                "the pull request's head moved since it was read; refresh and retry".to_string(),
+                Map::new(),
+            ),
+            &reply,
         ));
     }
     if status == 405 {
-        return Err(failure(
-            kind::NOT_MERGEABLE,
-            "GitHub reports this pull request is not mergeable".to_string(),
-            Map::new(),
+        return Err(with_record(
+            failure(
+                kind::NOT_MERGEABLE,
+                "GitHub reports this pull request is not mergeable".to_string(),
+                Map::new(),
+            ),
+            &reply,
         ));
     }
     if status != 200 {
-        return Err(upstream_error(status, &response));
+        return Err(refusal(&reply));
     }
 
     let merged = response
@@ -1446,7 +1851,7 @@ fn pr_merge(
         summary: format!(
             "merged PR #{} on {} via {}",
             pr.number,
-            config.repo,
+            repo,
             method.as_str()
         ),
         data: Value::Object(data).to_string(),
@@ -1454,7 +1859,7 @@ fn pr_merge(
             ("state_effect".to_string(), "mutate".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:pr:{}", config.repo, pr.number),
+                format!("github:{}:pr:{}", repo, pr.number),
             ),
         ],
     })
@@ -1475,11 +1880,12 @@ const PROTECTED_BASE_HINT: &str = "; a protected base branch refuses a commit th
 /// written until the commit exists.
 fn merge_as_identity(
     config: &Config,
+    repo: &str,
     identity: &CommitIdentity,
     method: MergeMethod,
     input: &PrMergeInput,
     pr: &github::PullRequest,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
 ) -> Result<Response, Response> {
     let number = pr.number;
     if pr.state != "open" {
@@ -1492,14 +1898,14 @@ fn merge_as_identity(
             Map::new(),
         ));
     }
-    if pr.head_repo.as_deref() != Some(config.repo.as_str()) {
+    if pr.head_repo.as_deref() != Some(repo) {
         return Err(failure(
             kind::REPO_NOT_ALLOWED,
             format!(
                 "PR #{number}'s head branch is in {}, not the pinned repo {}; a commit this tool \
                  builds can only merge a head branch in the pinned repo",
                 pr.head_repo.as_deref().unwrap_or("an unknown repository"),
-                config.repo
+                repo
             ),
             Map::new(),
         ));
@@ -1563,16 +1969,17 @@ fn merge_as_identity(
         }
     }
 
-    let (status, commit_body) = send(
+    let reply = send(
         transport,
         "GET",
-        &github::get_commit_path(&config.repo, test_merge),
+        &github::get_commit_path(repo, test_merge),
         None,
     )?;
+    let (status, commit_body) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &commit_body));
+        return Err(refusal(&reply));
     }
-    let merged = github::parse_git_commit(&commit_body).map_err(response_invalid)?;
+    let merged = github::parse_git_commit(commit_body).map_err(response_invalid)?;
     let [base_tip, merged_head] = merged.parents.as_slice() else {
         return Err(stale_test_merge(number));
     };
@@ -1584,7 +1991,7 @@ fn merge_as_identity(
         method,
         trailer::PrText {
             number,
-            owner: repo_owner(&config.repo),
+            owner: repo_owner(repo),
             head_ref: &pr.head_ref,
             title: &pr.title,
             body: &pr.body,
@@ -1598,23 +2005,24 @@ fn merge_as_identity(
     };
     let commit_request =
         github::create_built_commit_body(&message, &merged.tree, &parents, identity);
-    let (status, created) = send(
+    let reply = send(
         transport,
         "POST",
-        &github::create_commit_path(&config.repo),
+        &github::create_commit_path(repo),
         Some(&commit_request),
     )?;
+    let (status, created) = (reply.status, &reply.body);
     if status != 201 {
-        return Err(upstream_error(status, &created));
+        return Err(refusal(&reply));
     }
-    let built = github::created_sha(&created).map_err(response_invalid)?;
+    let built = github::created_sha(created).map_err(response_invalid)?;
 
     if method == MergeMethod::Squash {
-        move_head_to_squash(config, pr, &built, transport)?;
-        fast_forward_base(config, pr, method, &built, transport)
+        move_head_to_squash(repo, pr, &built, transport)?;
+        fast_forward_base(repo, pr, method, &built, transport)
             .map_err(|response| with_data(response, "head_sha", json!(built)))?;
     } else {
-        fast_forward_base(config, pr, method, &built, transport)?;
+        fast_forward_base(repo, pr, method, &built, transport)?;
     }
 
     let mut data = Map::new();
@@ -1630,7 +2038,7 @@ fn merge_as_identity(
         status: OpStatus::Passed,
         summary: format!(
             "merged PR #{number} on {} via {} as {} <{}>",
-            config.repo,
+            repo,
             method.as_str(),
             identity.name,
             identity.email
@@ -1640,7 +2048,7 @@ fn merge_as_identity(
             ("state_effect".to_string(), "mutate".to_string()),
             (
                 "resource_id".to_string(),
-                format!("github:{}:pr:{number}", config.repo),
+                format!("github:{}:pr:{number}", repo),
             ),
         ],
     })
@@ -1660,17 +2068,18 @@ fn stale_test_merge(number: u64) -> Response {
 /// Point the PR's head branch at the squashed commit, after checking it still holds the head
 /// that was squashed.
 fn move_head_to_squash(
-    config: &Config,
+    repo: &str,
     pr: &github::PullRequest,
     squashed: &str,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
 ) -> Result<(), Response> {
-    let ref_path = github::get_ref_path(&config.repo, &pr.head_ref);
-    let (status, body) = send(transport, "GET", &ref_path, None)?;
+    let ref_path = github::get_ref_path(repo, &pr.head_ref);
+    let reply = send(transport, "GET", &ref_path, None)?;
+    let (status, body) = (reply.status, &reply.body);
     if status != 200 {
-        return Err(upstream_error(status, &body));
+        return Err(refusal(&reply));
     }
-    let current = github::ref_sha(&body).map_err(response_invalid)?;
+    let current = github::ref_sha(body).map_err(response_invalid)?;
     if current != pr.head_sha {
         return Err(failure(
             kind::HEAD_MOVED,
@@ -1682,32 +2091,33 @@ fn move_head_to_squash(
             Map::new(),
         ));
     }
-    let (status, body) = send(
+    let reply = send(
         transport,
         "PATCH",
-        &github::update_ref_path(&config.repo, &pr.head_ref),
+        &github::update_ref_path(repo, &pr.head_ref),
         Some(&github::update_ref_body(squashed, true)),
     )?;
-    if !(200..300).contains(&status) {
-        return Err(upstream_error(status, &body));
+    if !(200..300).contains(&reply.status) {
+        return Err(refusal(&reply));
     }
     Ok(())
 }
 
 /// Fast-forward the base branch to the built commit.
 fn fast_forward_base(
-    config: &Config,
+    repo: &str,
     pr: &github::PullRequest,
     method: MergeMethod,
     built: &str,
-    transport: &mut dyn Transport,
+    transport: &mut Link<'_>,
 ) -> Result<(), Response> {
-    let (status, body) = send(
+    let reply = send(
         transport,
         "PATCH",
-        &github::update_ref_path(&config.repo, &pr.base_ref),
+        &github::update_ref_path(repo, &pr.base_ref),
         Some(&github::update_ref_body(built, false)),
     )?;
+    let (status, body) = (reply.status, &reply.body);
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -1729,9 +2139,12 @@ fn fast_forward_base(
             ),
             _ => format!("{moved}; run pr_merge again"),
         };
-        return Err(failure(kind::CONFLICT, message, Map::new()));
+        return Err(with_record(
+            failure(kind::CONFLICT, message, Map::new()),
+            &reply,
+        ));
     }
-    Err(upstream_error_with_hint(status, &body, PROTECTED_BASE_HINT))
+    Err(refusal_with_hint(&reply, PROTECTED_BASE_HINT))
 }
 
 /// `response` with `key` added to its `data` object.
@@ -2002,6 +2415,49 @@ mod tests {
             "{:?}",
             unauthorized.summary
         );
+    }
+
+    #[test]
+    fn a_secret_and_a_route_never_format_the_value() {
+        let secret = Secret::new("ghp_fakeGlobexValue0123456789");
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        let route = Route::Direct {
+            base_url: "http://127.0.0.1:2",
+            secret: &secret,
+        };
+        let shown = format!("{route:?}");
+        assert!(!shown.contains("ghp_fakeGlobexValue0123456789"), "{shown}");
+        assert_eq!(secret.expose(), "ghp_fakeGlobexValue0123456789");
+    }
+
+    #[test]
+    fn redaction_reaches_keys_values_and_metadata() {
+        let secret = "ghp_fakeGlobexValue0123456789";
+        let response = Response {
+            status: OpStatus::Error,
+            summary: format!("a {secret} b"),
+            data: json!({"k": [format!("x{secret}")], format!("key{secret}"): 1}).to_string(),
+            metadata: vec![(format!("m{secret}"), format!("v{secret}"))],
+        };
+        let redacted = redact_response(response, secret);
+        assert_eq!(redacted.summary, "a [redacted] b");
+        assert_eq!(
+            data(&redacted),
+            json!({"k": ["x[redacted]"], "key[redacted]": 1})
+        );
+        assert_eq!(
+            redacted.metadata,
+            vec![("m[redacted]".to_string(), "v[redacted]".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_body_cut_lands_on_a_character_boundary() {
+        assert_eq!(cut_at_char_boundary("abc", 4096), "abc");
+        let text = format!("{}€", "a".repeat(4095));
+        assert_eq!(cut_at_char_boundary(&text, 4096), "a".repeat(4095));
+        let text = format!("{}é", "a".repeat(4094));
+        assert_eq!(cut_at_char_boundary(&text, 4096), text);
     }
 
     #[test]

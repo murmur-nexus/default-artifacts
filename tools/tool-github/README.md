@@ -1,10 +1,12 @@
 # tool-github
 
-Pushes a local commit range from a capsule's workdir to one GitHub repo, and the remote branch
-lands on the identical SHA. It also fetches a branch back, and opens, edits, inspects, lists and
-merges pull requests on that repo. The operator pins the repo and binds the GitHub token on the tool's
-entry, and the runtime attaches the token to every request. The tool never holds, reads or builds
-the token, and it never spawns `git`: it reads `.git` from the workdir and talks to GitHub's API.
+Pushes a local commit range from a capsule's workdir to a pinned GitHub repo, and the remote
+branch lands on the identical SHA. It also fetches a branch back, and opens, edits, inspects,
+lists and merges pull requests on the pinned repos. The operator pins the repos and binds the
+GitHub token on the tool's entry, and the runtime attaches the token to every request. The tool
+never holds, reads or builds that token. An owner the operator maps to an environment variable
+is the one exception: see [One token per owner](#one-token-per-owner). The tool never spawns
+`git`: it reads `.git` from the workdir and talks to GitHub's API.
 
 WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs a murmur runtime that
 supports per-entry credential gateways: the first murmur release after v0.3.0 (murmur #191).
@@ -12,7 +14,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.11.0
+mur install -g murmur/tool-github@0.12.0
 ```
 
 ## Binding the token
@@ -23,7 +25,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.11.0
+    version: 0.12.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -59,8 +61,8 @@ in the capsule manifest and store the token with mur config set -g credentials.G
 
 ## Who holds the token
 
-The tool never holds, reads or builds the token. Its bundled `murmur.yaml` declares only how
-GitHub takes a token:
+The tool never holds, reads or builds the gateway token, the one `gateway.api_key` binds. Its
+bundled `murmur.yaml` declares only how GitHub takes a token:
 
 ```yaml
 upstream_auth:
@@ -76,15 +78,80 @@ attaches exactly one rendered from the token, and forwards the request over TLS 
 | Where a token might be put | Result |
 |---|---|
 | A literal token in `config:` | Refused, as is any `config:` key whose name contains `key`, `token`, `secret`, `password`, `authoriz`, `bearer` or `credential` (`config_invalid`) |
-| An environment variable the tool reads | Not supported: the tool reads only `MURMUR_ARTIFACT_CONFIG` and `MURMUR_GATEWAY_ENDPOINT` |
-| No `gateway:` on the entry | Every call returns `gateway_missing` and nothing is sent |
+| An environment variable the tool reads | Only the variable `owners` maps to the call's repo owner, which the tool does hold for that call (see [One token per owner](#one-token-per-owner)). Otherwise the tool reads only `MURMUR_ARTIFACT_CONFIG` and `MURMUR_GATEWAY_ENDPOINT` |
+| No `gateway:` on the entry | Every call returns `gateway_missing` and nothing is sent. With `owners` set, a call on an unmapped owner returns `credential_missing` instead |
 
 ## Network
 
-Do not list `api.github.com` in any `network.allow`. Gateway requests are not checked against the
-allow-list, so such an entry grants only direct, tokenless reach to GitHub, and murmur warns
-`W-SEC-025`. `allow: []` on the entry removes all direct egress, leaving the gateway as the tool's
-only way out.
+Without `owners`, do not list `api.github.com` in any `network.allow`. Gateway requests are not
+checked against the allow-list, so such an entry grants only direct, tokenless reach to GitHub,
+and murmur warns `W-SEC-025`. `allow: []` on the entry removes all direct egress, leaving the
+gateway as the tool's only way out. With `owners`, the direct requests need the `api_url` host in
+both the entry's and the capsule's `network.allow` (see [One token per owner](#one-token-per-owner)).
+
+## One token per owner
+
+One entry can work on repos of several owners. murmur brokers one key per artifact entry, and it
+replaces any `Authorization` header the tool sets on a gateway request. A second owner's token
+therefore cannot go through the gateway. The tool reads it from an environment variable instead,
+and sends that owner's calls directly to GitHub.
+
+| Call's repo owner | Credential | Where the request goes |
+|---|---|---|
+| Listed under `owners` | The token in that variable | Directly to `api_url`, with one `Authorization: Bearer <token>` header the tool builds |
+| Not listed, entry binds `gateway:` | The gateway token | The gateway, exactly as with `repo:` alone |
+| Not listed, no `gateway:` | None | Refused with `credential_missing` before anything is sent |
+
+```yaml
+artifacts:
+  - name: murmur/tool-github
+    version: 0.12.0
+    runtime: tool
+    gateway:
+      endpoint: https://api.github.com
+      api_key: ${GITHUB_TOKEN}       # acme's token, brokered
+    capabilities:
+      network:
+        allow: [api.github.com]      # the direct requests for globex
+    config:
+      config_version: 1
+      repos: [acme/widgets, globex/gadgets]
+      owners:
+        globex: GLOBEX_GITHUB_PAT    # globex's token, read from the environment
+
+capabilities:
+  network:
+    allow: [api.github.com]          # the capsule ceiling must allow the direct host too
+  env:
+    allow: [GLOBEX_GITHUB_PAT]
+```
+
+Set the variable in the environment `mur run` starts from:
+
+```bash
+GLOBEX_GITHUB_PAT=<globex token> mur run --manifest murmur.yaml --task "…"
+```
+
+These trade-offs come with it:
+
+| Trade-off | Detail |
+|---|---|
+| Every WASM component reads the variable | `capabilities.env.allow` is capsule-wide. The entry's own `capabilities.env` has no effect on a WASM tool. Every WASM component in the capsule, drivers included, can read `GLOBEX_GITHUB_PAT`. The gateway token stays brokered, and no component sees it |
+| `W-SEC-024` at launch | murmur warns that `capabilities.env.allow` names a credential-shaped variable (`PAT` is a credential-shaped segment) that it does not broker |
+| `W-SEC-025` at launch | When the direct host is the gateway's host, as `api.github.com` is above, murmur warns that the allow-list entry grants direct reach to the gateway's upstream. Here that reach is what the direct requests need |
+| Names murmur refuses | murmur refuses `GITHUB_TOKEN`, `GH_TOKEN`, `*_API_KEY`, `AWS_*`, `DOCKER_*` and the other backstop names in `env.allow` with `E-CAP-016`. `config:` refuses them in `owners` for the same reason |
+| Unmetered | Like the gateway requests, the direct requests count toward no spend ceiling |
+
+Use the gateway for the owner that has it, and map only the owners it cannot cover. A token read
+from the environment reaches only the `Authorization` header of that owner's requests. Wherever
+else its value would appear, in the summary, `data` or metadata, the tool replaces it with
+`[redacted]`.
+
+A direct request murmur's allow-list refuses is refused before it connects, so a missing
+`network.allow` entry shows up as `transport_error`. That message names `api_url` and the entry's
+`capabilities.network.allow`.
+
+For GitHub Enterprise Server, set `api_url: https://ghe.example.com/api/v3`.
 
 ## Cost
 
@@ -97,19 +164,23 @@ one request per tree and blob the local repository lacks.
 
 ## Pinning the repo
 
-`repo` in `config:` is required. Every request goes to that repo and no other. A `pr_create`
-whose `head` names another owner's fork (`someone:branch`) is refused with `repo_not_allowed`
-before anything is sent.
+`config:` pins either one repo, as `repo`, or several, as `repos`. Every request goes to the
+repo the call names, and only a pinned repo can be named. With several pinned, each call names
+its repo in `repo`. A `pr_create` whose `head` names another owner's fork (`someone:branch`) is
+refused with `repo_not_allowed` before anything is sent.
 
 ## Configuration
 
-`config:` is required, because `repo` has no default. An entry with no `config:` block is refused
-with `config_invalid`.
+`config:` is required, because `repo` or `repos` has no default. An entry with no `config:` block
+is refused with `config_invalid`.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `config_version` | integer | required | Must be `1` |
-| `repo` | string | required | The one repo this entry may touch, as `owner/name` |
+| `repo` | string | required, unless `repos` is set | The one repo this entry may touch, as `owner/name`. Never together with `repos` |
+| `repos` | non-empty list of `owner/name` | required, unless `repo` is set | The repos this entry may touch. No two may differ only in case. Never together with `repo` |
+| `owners` | mapping of owner → variable name | unset | The environment variable holding each listed owner's token (see [One token per owner](#one-token-per-owner)). Each owner must own a pinned repo; two owners that differ only in case are refused. Each value is a variable name matching `^[A-Z_][A-Z0-9_]*$`, never a token. A name murmur refuses with `E-CAP-016` is refused. Unset sends every call through the gateway |
+| `api_url` | string | `https://api.github.com` | Where an owner-mapped call goes: `https://` with a host and optional port and path, or `http://` to `localhost`, `127.0.0.1` or `[::1]`. Userinfo, a query and a fragment are refused. Only allowed with `owners` |
 | `allow_merge` | boolean | `false` | `pr_merge` is refused with `operation_not_allowed` unless `true` |
 | `merge_methods` | list of `merge`, `squash`, `rebase` | `[]` | The methods `pr_merge` may use. The first is the default when the call names none |
 | `allow_force_push` | boolean | `false` | A `push` with `force: true` is refused with `operation_not_allowed` unless `true` |
@@ -386,7 +457,13 @@ squashed commit the PR's head branch now holds, with the same change as before. 
 
 ## Input
 
-`{"op": …, …}`. A field set to `""`, `0`, `false` or `null` counts as absent, so a model that
+`{"op": …, …}`. Every op also takes `repo`, the pinned repo the call is for, as `owner/name`. It
+matches a pinned repo in any case and resolves to the pinned spelling. It is required when
+`config:` pins more than one repo, and optional with one, where a call without it works as in
+0.11.0. A `repo` that is not pinned is `repo_not_allowed`, and a missing one with several pinned
+is `invalid_input`; neither sends anything.
+
+A field set to `""`, `0`, `false` or `null` counts as absent, so a model that
 fills every schema property on every call, as OpenAI's strict function calling does, sends the
 same request as one that sends only the op's own fields. No field gives one of those values
 a meaning of its own: every boolean defaults to `false`, an empty `branch` is the default
@@ -437,6 +514,36 @@ A `squash` with `commit_identity` set that fails after it rewrote the PR's head 
 `body_mismatch` adds `number`, `url`, `body_file`, `sent_bytes`, `stored_bytes` and
 `first_difference`.
 
+### The request record
+
+Every failure caused by a GitHub answer of HTTP 400 or more adds `request`, a record of the
+request that answer replied to. That covers the `upstream_*`, `not_found` and `rate_limited`
+failures, `conflict`, `head_moved` and `not_mergeable` read from a GitHub status, and a
+`response_invalid` whose 400-or-more body is not JSON.
+
+| Key | Type | Value |
+|---|---|---|
+| `method` | string | `GET`, `POST`, `PATCH` or `PUT` |
+| `path` | string | The path and query as sent, starting with `/`. Never the gateway address or `api_url` |
+| `credential` | string | `gateway`, or the name of the variable whose token the request carried |
+| `status` | integer | GitHub's HTTP status; equal to `http_status` whenever both are present |
+| `github_message` | string or `null` | GitHub's top-level `message`, cut to 1,000 characters with `…`; `null` when absent or the body is not JSON |
+| `errors` | list | The same sanitized list as the top-level `errors`; absent when there is none |
+| `errors_omitted` | integer | Present only when more than 10 entries survived sanitizing |
+| `body` | string or `null` | The request body sent, cut to at most 4,096 bytes on a UTF-8 character boundary; `null` for a request with no body |
+| `body_bytes` | integer | The full length of the body sent; `0` with none |
+| `body_truncated` | boolean | Whether `body` was cut |
+
+The record never holds a header or a token. These carry no record: a success, `pr_view`'s
+`missing` entries, failures found before sending (`invalid_input`, `config_invalid`,
+`repo_not_allowed`, `operation_not_allowed`, `credential_missing`, `gateway_missing`,
+`repo_unreadable`, `body_file` refusals), a redirect, a `transport_error`, and a
+`response_invalid` on a 2xx.
+
+The record reaches the session trace inside the call's `tool_call.output`, which murmur writes
+only under `trace.capture: content`. Under the default `meta`, murmur's `network_request` lines
+carry the method, host, status and body hashes, but never a path or a body.
+
 | Rule | Behaviour |
 |---|---|
 | Kept from an object entry | `resource`, `field`, `code` and `message`, each only when its value is a string. Every other key is dropped, including `value`, where GitHub can echo a submitted value |
@@ -451,8 +558,9 @@ A `squash` with `commit_identity` set that fails after it rewrote the PR's head 
 |---|---|
 | `invalid_input` | The input breaks a rule above (an unusable `body_file` included), or the push meets a signed commit GitHub lacks or a gitlink |
 | `config_invalid` | `config:` is missing or breaks a rule above |
-| `gateway_missing` | The entry has no `gateway:` |
-| `repo_not_allowed` | `pr_create`'s `head` names a fork outside the pinned repo, or a `commit_identity` merge's head branch is outside it |
+| `gateway_missing` | The entry has no `gateway:`, and `config:` sets no `owners` |
+| `credential_missing` | The call's repo owner has no token: `owners` maps it to a variable that is unset, empty or blank in the tool's environment, or `owners` is set, does not list it, and the entry has no `gateway:`. The message names the owner, and the variable when there is one. Nothing is sent |
+| `repo_not_allowed` | The call's `repo` is not pinned, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it |
 | `repo_unreadable` | The local repository has no objects directory, uses alternates, has an unpaired pack, a pack set over 256 MiB, or lacks or cannot decode an object the operation needs |
 | `repo_unwritable` | `fetch` could not write an object or update the remote-tracking ref |
 | `operation_not_allowed` | A `config:` gate refuses the call: merging, a merge method, force-pushing, pushing the default branch, or a fetch over 10,000 commits |
@@ -468,7 +576,8 @@ A `squash` with `commit_identity` set that fails after it rewrote the PR's head 
 | `response_invalid` | A body that is not JSON or lacks a field, or an object whose SHA differs from the one expected |
 | `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit` |
 
-Configuration, input and gateway are checked, in that order, before any request.
+Configuration, input, the call's repo and its credential (the gateway, or the owner's variable)
+are checked, in that order, before any request.
 
 ## Changes from the predecessor tool 0.2.0
 
@@ -500,18 +609,20 @@ Not changed:
 
 | Item | Location |
 |---|---|
-| Transport | `wasm_tool` in `src/lib.rs`: blocking requests over `wasi:http`, and the crate's only environment reads |
+| Transport | `wasm_tool` in `src/lib.rs`: blocking requests over `wasi:http` to the gateway or `api_url`, and the crate's only environment reads |
+| Direct-route header | `authorization_header` in `src/lib.rs`, the only function that puts a token in a header |
 | Everything else | Host-testable modules that take their inputs as parameters: `config`, `input`, `ops`, `github`, `footer`, `trailer`, and the object store and push planner under `git/` |
 
 | Suite | Proves |
 |---|---|
-| unit tests (`src/`) | config, input, footer and trailer rules, the object reader and push planner, and source invariants: no credential read, no GitHub host outside one constant, no predecessor-product name |
+| unit tests (`src/`) | config, input, footer and trailer rules, the object reader and push planner, and source invariants: environment reads limited to the two `MURMUR_*` variables and the owner lookup, the token header built in one function, no GitHub host outside one constant, no predecessor-product name |
 | `tests/ops_scenarios.rs` | every op and `error_kind` against a recording fake, including a fake GitHub that recomputes real git ids |
+| `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
-| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, and a `commit_identity` squash's six requests |
-| `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session |
+| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, and per-owner routing with the request record |
+| `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace |
 
 ```bash
 cargo test -p tool-github

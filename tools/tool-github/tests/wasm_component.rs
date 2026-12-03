@@ -107,6 +107,17 @@ fn run_component_in_dir(
     config: Option<&str>,
     data: &str,
 ) -> ToolResult {
+    run_component_with_env(dir, gateway, config, data, &[])
+}
+
+/// [`run_component_in_dir`] with `extra_env` added to the guest environment.
+fn run_component_with_env(
+    dir: &Path,
+    gateway: Option<&str>,
+    config: Option<&str>,
+    data: &str,
+    extra_env: &[(&str, &str)],
+) -> ToolResult {
     let mut engine_config = Config::new();
     engine_config.wasm_component_model(true);
     let engine = Engine::new(&engine_config).expect("engine");
@@ -125,6 +136,9 @@ fn run_component_in_dir(
     }
     if let Some(config) = config {
         builder.env(tool_github::ARTIFACT_CONFIG_ENV, config);
+    }
+    for (name, value) in extra_env {
+        builder.env(name, value);
     }
     let mut store = Store::new(
         &engine,
@@ -1288,4 +1302,139 @@ fn the_wasm_component_squashes_as_the_configured_identity() {
         })
         .collect();
     assert_eq!(actual, expected);
+}
+
+// ── one credential per owner ────────────────────────────────────────────────
+
+const OWNER_TOKEN: &str = "ghp_fakeGlobexValue0123456789";
+
+fn two_owners(api_url: &str) -> String {
+    json!({
+        "config_version": 1,
+        "repos": ["acme/widgets", "globex/gadgets"],
+        "owners": {"globex": "GLOBEX_GITHUB_PAT"},
+        "api_url": api_url,
+    })
+    .to_string()
+}
+
+fn run_with_owner_token(gateway: &str, config: &str, data: &str) -> ToolResult {
+    let workdir = tempfile::tempdir().unwrap();
+    run_component_with_env(
+        workdir.path(),
+        Some(gateway),
+        Some(config),
+        data,
+        &[("GLOBEX_GITHUB_PAT", OWNER_TOKEN)],
+    )
+}
+
+fn authorization(request: &Recorded) -> Option<&str> {
+    request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn the_wasm_component_sends_each_owner_by_its_own_route_and_token() {
+    let gateway = FakeGithub::start("HTTP/1.1 200 OK", "[]".to_string());
+    let api = FakeGithub::start("HTTP/1.1 200 OK", "[]".to_string());
+    let config = two_owners(&api.endpoint);
+
+    let result = run_with_owner_token(
+        &gateway.endpoint,
+        &config,
+        r#"{"op":"pr_list","repo":"globex/gadgets"}"#,
+    );
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?}",
+        result.summary
+    );
+    let direct = api.requests();
+    assert_eq!(direct.len(), 1);
+    assert!(
+        direct[0]
+            .request_line
+            .starts_with("GET /repos/globex/gadgets/pulls "),
+        "{}",
+        direct[0].request_line
+    );
+    assert_eq!(
+        authorization(&direct[0]),
+        Some(format!("Bearer {OWNER_TOKEN}").as_str())
+    );
+    assert!(gateway.requests().is_empty(), "nothing went to the gateway");
+    assert!(!format!("{result:?}").contains(OWNER_TOKEN));
+
+    let result = run_with_owner_token(
+        &gateway.endpoint,
+        &config,
+        r#"{"op":"pr_list","repo":"acme/widgets"}"#,
+    );
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?}",
+        result.summary
+    );
+    let brokered = gateway.requests();
+    assert_eq!(brokered.len(), 1);
+    assert!(
+        brokered[0]
+            .request_line
+            .starts_with("GET /repos/acme/widgets/pulls "),
+        "{}",
+        brokered[0].request_line
+    );
+    assert_eq!(authorization(&brokered[0]), None);
+    assert_eq!(api.requests().len(), 1, "nothing more went direct");
+    assert!(!format!("{result:?}").contains(OWNER_TOKEN));
+}
+
+#[test]
+fn the_wasm_component_returns_the_request_record_for_a_refused_direct_call() {
+    let gateway = FakeGithub::start("HTTP/1.1 200 OK", "[]".to_string());
+    let refusing = FakeGithub::start(
+        "HTTP/1.1 422 Unprocessable Entity",
+        json!({"message": format!("Validation Failed for {OWNER_TOKEN}"),
+               "errors": [{"resource": "PullRequest", "field": "head", "code": "invalid"}]})
+        .to_string(),
+    );
+    let result = run_with_owner_token(
+        &gateway.endpoint,
+        &two_owners(&refusing.endpoint),
+        r#"{"op":"pr_create","repo":"globex/gadgets","title":"t","head":"feature-x","base":"main"}"#,
+    );
+    assert!(
+        matches!(result.status, Status::Error),
+        "{:?}",
+        result.summary
+    );
+    assert!(
+        !format!("{result:?}").contains(OWNER_TOKEN),
+        "the token reached the ToolResult: {result:?}"
+    );
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    assert_eq!(data["error_kind"], json!("upstream_error"));
+    assert_eq!(data["http_status"], json!(422));
+    let record = &data["request"];
+    assert_eq!(record["method"], json!("POST"));
+    assert_eq!(record["path"], json!("/repos/globex/gadgets/pulls"));
+    assert_eq!(record["credential"], json!("GLOBEX_GITHUB_PAT"));
+    assert_eq!(record["status"], json!(422));
+    assert_eq!(
+        record["github_message"],
+        json!("Validation Failed for [redacted]")
+    );
+    assert_eq!(
+        record["errors"],
+        json!([{"resource": "PullRequest", "field": "head", "code": "invalid"}])
+    );
+    let sent = refusing.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(record["body"], json!(sent[0].body.to_string()));
+    assert_eq!(record["body_truncated"], json!(false));
+    assert!(gateway.requests().is_empty());
 }

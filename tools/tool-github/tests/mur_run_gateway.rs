@@ -307,7 +307,13 @@ fn startup_path(stdout: &str, label: &str) -> Option<PathBuf> {
 /// Run one task to completion; return its output and the session workdir and records
 /// directory it reported.
 fn run_session(staging: &Staging) -> Session {
+    run_session_with_env(staging, &[])
+}
+
+/// [`run_session`] with `env` added to `mur run`'s own environment.
+fn run_session_with_env(staging: &Staging, env: &[(&str, &str)]) -> Session {
     let mut command = mur(&staging.home);
+    command.envs(env.iter().copied());
     command.args([
         "run",
         "--manifest",
@@ -447,6 +453,17 @@ impl Upstream {
 
     /// An upstream answering every request with `status`, such as `201 Created`.
     fn start_with_status(status: &'static str, responses: Vec<String>) -> Self {
+        Self::start_scripted(
+            responses
+                .into_iter()
+                .map(|response| (status, response))
+                .collect(),
+        )
+    }
+
+    /// An upstream answering request `n` with `responses[n]`, status and body (the last one
+    /// repeats).
+    fn start_scripted(responses: Vec<(&'static str, String)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -458,7 +475,7 @@ impl Upstream {
                     continue;
                 };
                 recorded.lock().unwrap().push(request);
-                let body = &responses[index.min(responses.len() - 1)];
+                let (status, body) = &responses[index.min(responses.len() - 1)];
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
@@ -913,4 +930,181 @@ fn a_five_mib_pr_body_reaches_github_through_the_gateway() {
     let result = tool_result_text(&llm, "toolu_big");
     assert!(result.contains(r#""ok":true"#), "{result}");
     assert!(result.contains(r#""number":1"#), "{result}");
+}
+
+/// One entry, two owners: the mapped owner's token comes from `mur run`'s environment through
+/// `capabilities.env.allow` and goes directly to `api_url`; the other owner's goes through the
+/// gateway with the brokered key; and a refused direct call's request record reaches the trace
+/// under `trace.capture: content`, with neither token anywhere on disk or in the output.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn each_owner_uses_its_own_credential_and_a_refusal_reaches_the_trace() {
+    const OWNER_VARIABLE: &str = "GLOBEX_GITHUB_PAT";
+    let staging = stage();
+    let owner_token = format!("ghp-owner-{}", staging.marker);
+    let gateway = Upstream::start(vec!["[]".to_string()]);
+    let direct = Upstream::start_scripted(vec![
+        ("200 OK", "[]".to_string()),
+        (
+            "422 Unprocessable Entity",
+            json!({"message": "Validation Failed",
+                   "errors": [{"resource": "PullRequest", "field": "head", "code": "invalid"}]})
+            .to_string(),
+        ),
+    ]);
+    let llm = Upstream::start(vec![
+        tool_use_response(
+            "toolu_direct",
+            json!({"op": "pr_list", "repo": "globex/gadgets"}),
+        ),
+        tool_use_response(
+            "toolu_gateway",
+            json!({"op": "pr_list", "repo": "acme/widgets"}),
+        ),
+        tool_use_response(
+            "toolu_refused",
+            json!({"op": "pr_create", "repo": "globex/gadgets", "title": "t",
+                   "head": "feature-x", "base": "main"}),
+        ),
+        end_turn_response(),
+    ]);
+    let api_host = direct.endpoint.trim_start_matches("http://").to_string();
+    let (tool, driver) = (&staging.tool, &staging.driver);
+    fs::write(
+        staging.manifest(),
+        format!(
+            "name: github-owner-proof\nversion: 0.1.0\nartifacts:\n\
+             \x20 - name: {driver_ref}\n    version: {driver_version}\n    runtime: driver\n    \
+             gateway:\n      endpoint: {llm}\n      api_key: test-key\n\
+             \x20 - name: {tool_ref}\n    version: {tool_version}\n    runtime: tool\n    \
+             gateway:\n      endpoint: {gateway}\n      api_key: ${{{CREDENTIAL_NAME}}}\n    \
+             capabilities:\n      network:\n        allow: [\"{api_host}\"]\n    \
+             config:\n      config_version: 1\n      repos: [acme/widgets, globex/gadgets]\n      \
+             owners: {{globex: {OWNER_VARIABLE}}}\n      api_url: {api_url}\n\
+             capabilities:\n  network:\n    allow: [\"{api_host}\"]\n  env:\n    allow: [{OWNER_VARIABLE}]\n\
+             trace:\n  capture: content\n\
+             inference:\n  transport: http\n  model: test-model\n  max_tokens: 1024\n  driver:\n    \
+             artifact: {driver_ref}\n",
+            driver_ref = driver.reference(),
+            driver_version = driver.version,
+            tool_ref = tool.reference(),
+            tool_version = tool.version,
+            llm = llm.endpoint,
+            gateway = gateway.endpoint,
+            api_url = direct.endpoint,
+        ),
+    )
+    .unwrap();
+
+    let Session {
+        output,
+        workdir,
+        records,
+    } = run_session_with_env(&staging, &[(OWNER_VARIABLE, &owner_token)]);
+
+    let authorization = |request: &Recorded| -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.clone())
+            .collect()
+    };
+    let direct_requests = direct.requests();
+    assert_eq!(direct_requests.len(), 2, "{direct_requests:?}");
+    assert!(direct_requests[0]
+        .request_line
+        .starts_with("GET /repos/globex/gadgets/pulls "));
+    assert!(direct_requests[1]
+        .request_line
+        .starts_with("POST /repos/globex/gadgets/pulls "));
+    for request in &direct_requests {
+        assert_eq!(
+            authorization(request),
+            [format!("Bearer {owner_token}")],
+            "the direct fake sees the environment's token, once: {}",
+            request.request_line
+        );
+    }
+    let gateway_requests = gateway.requests();
+    assert_eq!(gateway_requests.len(), 1, "{gateway_requests:?}");
+    assert!(gateway_requests[0]
+        .request_line
+        .starts_with("GET /repos/acme/widgets/pulls "));
+    assert_eq!(
+        authorization(&gateway_requests[0]),
+        [format!("Bearer {}", staging.marker)],
+        "the gateway fake sees the brokered token, once"
+    );
+    println!(
+        "direct fake: {} request(s) with the env token; gateway fake: {} with the brokered one",
+        direct_requests.len(),
+        gateway_requests.len()
+    );
+
+    let refused: Value = serde_json::from_str(&tool_result_text(&llm, "toolu_refused")).unwrap();
+    assert_eq!(refused["error_kind"], json!("upstream_error"));
+    assert_eq!(refused["request"]["credential"], json!(OWNER_VARIABLE));
+    assert_eq!(refused["request"]["status"], json!(422));
+
+    let trace = fs::read_to_string(records.join("trace.jsonl")).unwrap();
+    let outputs: Vec<String> = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("event_type").and_then(Value::as_str) == Some("tool_call"))
+        .filter_map(|event| event.get("output").map(Value::to_string))
+        .collect();
+    let record_line = outputs
+        .iter()
+        .find(|output| output.contains("/repos/globex/gadgets/pulls") && output.contains("422"))
+        .unwrap_or_else(|| {
+            panic!("no tool_call.output in the trace holds the refusal's record:\n{trace}")
+        });
+    for needle in ["request", "body_bytes", OWNER_VARIABLE, "Validation Failed"] {
+        assert!(record_line.contains(needle), "{needle} in {record_line}");
+    }
+    println!("trace tool_call.output holds the record: {record_line}");
+
+    let config_file = staging.home.path().join(".murmur/config.yaml");
+    let files: BTreeSet<PathBuf> = [
+        staging.project.path(),
+        staging.home.path(),
+        workdir.as_path(),
+        records.as_path(),
+    ]
+    .into_iter()
+    .flat_map(files_under)
+    .filter(|file| *file != config_file)
+    .collect();
+    for token in [staging.marker.as_str(), owner_token.as_str()] {
+        assert!(
+            !contains(&output.stdout, token.as_bytes()),
+            "{token} on stdout"
+        );
+        assert!(
+            !contains(&output.stderr, token.as_bytes()),
+            "{token} on stderr"
+        );
+        for file in &files {
+            assert!(
+                !contains(&fs::read(file).unwrap_or_default(), token.as_bytes()),
+                "a token leaked into {}",
+                file.display()
+            );
+        }
+    }
+    println!(
+        "token grep: 0 hits for either token in {} files, stdout and stderr",
+        files.len()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for code in ["W-SEC-024", "W-SEC-025"] {
+        println!(
+            "{code} at launch: {}",
+            stderr
+                .lines()
+                .find(|line| line.contains(code))
+                .unwrap_or("(not printed)")
+        );
+    }
 }

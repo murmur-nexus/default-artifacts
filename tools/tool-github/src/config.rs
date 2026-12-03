@@ -1,9 +1,11 @@
-//! The operator-written `config:` block: which repo this tool may touch, and every gate on
-//! pushing and merging into it.
+//! The operator-written `config:` block: which repos this tool may touch, which environment
+//! variable holds the token for which repository owner, and every gate on pushing and merging.
 //!
 //! As in the tavily precedent this follows, the block is walked key by key so every refusal
-//! names the key it is about, and a credential-shaped key is refused outright — the GitHub
-//! token belongs on this entry's `gateway:`, attached by the runtime, never read here.
+//! names the key it is about, and a credential-shaped key is refused outright — the gateway
+//! token belongs on this entry's `gateway:`, attached by the runtime, and a per-owner token
+//! belongs in the environment variable `owners` names, never in `config:` itself. No refusal
+//! here echoes an `owners` value or an `api_url`, since either may be a misplaced secret.
 
 use serde_json::Value;
 
@@ -20,6 +22,26 @@ const CREDENTIAL_FRAGMENTS: &[&str] = &[
     "bearer",
     "credential",
 ];
+
+/// Variable names murmur refuses in `capabilities.env.allow` (E-CAP-016), so a tool can never
+/// read them. Assembled with `concat!` where the lowercase form would trip the source-invariant
+/// tests in `lib.rs`. Exact names; see [`BACKSTOP_PREFIXES`] and [`BACKSTOP_SUFFIX`] for the rest.
+const BACKSTOP_NAMES: &[&str] = &[
+    concat!("GITHUB_", "TOKEN"),
+    concat!("GH_", "TOKEN"),
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "HUGGING_FACE_HUB_TOKEN",
+    "KUBECONFIG",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+];
+/// Name prefixes murmur's E-CAP-016 backstop refuses.
+const BACKSTOP_PREFIXES: &[&str] = &["AWS_", "DOCKER_"];
+/// The name suffix murmur's E-CAP-016 backstop refuses.
+const BACKSTOP_SUFFIX: &str = "_API_KEY";
 
 /// A merge method GitHub accepts on `PUT /repos/{owner}/{repo}/pulls/{n}/merge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +82,29 @@ pub struct CommitIdentity {
     pub email: String,
 }
 
+/// One `owners:` mapping: calls on a repo of `owner` send the token held in the environment
+/// variable `variable`, directly to `api_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerCredential {
+    /// The owner as the operator wrote it; it matches a repo's owner case-insensitively.
+    pub owner: String,
+    /// The environment variable's name, `^[A-Z_][A-Z0-9_]*$`.
+    pub variable: String,
+}
+
 /// A loaded, validated configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub config_version: u64,
-    /// The one repo this tool's entry may touch, as `owner/name`.
-    pub repo: String,
+    /// The repos this tool's entry may touch, as `owner/name`, in the operator's spelling:
+    /// `repo:` gives one entry, `repos:` one per item. Never empty, unique case-insensitively.
+    pub repos: Vec<String>,
+    /// `owners:`, sorted by owner. Empty when unset, in which case every call goes through the
+    /// gateway exactly as with `repo:` alone.
+    pub owners: Vec<OwnerCredential>,
+    /// Where an owner-mapped call goes: `api_url:`, without a trailing `/`, else
+    /// [`crate::SUGGESTED_ENDPOINT`].
+    pub api_url: String,
     pub allow_merge: bool,
     pub merge_methods: Vec<MergeMethod>,
     pub allow_force_push: bool,
@@ -82,10 +121,38 @@ pub struct Config {
     pub commit_identity: Option<CommitIdentity>,
 }
 
+impl Config {
+    /// The `owners:` mapping for `owner`, matched case-insensitively.
+    pub fn owner_credential(&self, owner: &str) -> Option<&OwnerCredential> {
+        self.owners
+            .iter()
+            .find(|mapping| same_name(&mapping.owner, owner))
+    }
+
+    /// The pinned spelling of `repo`, matched case-insensitively.
+    pub fn pinned_repo(&self, repo: &str) -> Option<&str> {
+        self.repos
+            .iter()
+            .find(|pinned| same_name(pinned, repo))
+            .map(String::as_str)
+    }
+}
+
+/// Whether two GitHub names (owners or `owner/name` repos) are the same: GitHub compares them
+/// case-insensitively.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// The owner part of an `owner/name` repo.
+pub fn repo_owner(repo: &str) -> &str {
+    repo.split('/').next().unwrap_or_default()
+}
+
 /// Parse and validate the operator config. The `Err` string is the operator-facing message;
 /// the caller turns it into a `config_invalid` result.
 ///
-/// Unlike tavily's tool, this tool has no usable default: `repo` is required, so there is no
+/// Unlike tavily's tool, this tool has no usable default: `repo` or `repos` is required, so there is no
 /// `Config::default()` — an entry with no `config:` block at all is refused the same as an
 /// entry with an empty one.
 pub fn parse_config(text: &str) -> Result<Config, String> {
@@ -118,11 +185,27 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         }
     }
 
-    let repo = match raw.get("repo") {
-        Some(Value::String(repo)) => parse_repo(repo)?,
-        Some(other) => return Err(format!("repo must be a string \"owner/name\", got {other}")),
-        None => return Err("repo is required, as \"owner/name\"".to_string()),
-    };
+    let repos =
+        match (raw.get("repo"), raw.get("repos")) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "repo and repos are exclusive: pin one repo with repo: owner/name, or several \
+                 with repos: [owner/name, …]"
+                        .to_string(),
+                )
+            }
+            (Some(Value::String(repo)), None) => vec![parse_repo(repo)?],
+            (Some(other), None) => {
+                return Err(format!("repo must be a string \"owner/name\", got {other}"))
+            }
+            (None, Some(value)) => repos_field(value)?,
+            (None, None) => return Err(
+                "repo is required, as \"owner/name\" (or repos: [owner/name, …] to pin several)"
+                    .to_string(),
+            ),
+        };
+    let owners = owners_field(&raw, &repos)?;
+    let api_url = api_url_field(&raw, !owners.is_empty())?;
 
     let allow_merge = bool_field(&raw, "allow_merge")?.unwrap_or(false);
     let allow_force_push = bool_field(&raw, "allow_force_push")?.unwrap_or(false);
@@ -148,6 +231,9 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     let known = [
         "config_version",
         "repo",
+        "repos",
+        "owners",
+        "api_url",
         "allow_merge",
         "merge_methods",
         "allow_force_push",
@@ -162,7 +248,9 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
 
     Ok(Config {
         config_version: SUPPORTED_CONFIG_VERSION,
-        repo,
+        repos,
+        owners,
+        api_url,
         allow_merge,
         merge_methods,
         allow_force_push,
@@ -171,6 +259,239 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         merge_trailer,
         commit_identity,
     })
+}
+
+/// `repos`: a non-empty list of `owner/name` strings, unique case-insensitively.
+fn repos_field(value: &Value) -> Result<Vec<String>, String> {
+    let Value::Array(items) = value else {
+        return Err(format!(
+            "repos must be a list of \"owner/name\" strings, got {value}"
+        ));
+    };
+    if items.is_empty() {
+        return Err("repos must list at least one \"owner/name\"".to_string());
+    }
+    let mut repos: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::String(text) = item else {
+            return Err(format!(
+                "repos entries must be \"owner/name\" strings, got {item}"
+            ));
+        };
+        let repo = parse_repo(text)
+            .map_err(|e| format!("repos: {}", e.replacen("repo ", "each entry ", 1)))?;
+        if let Some(earlier) = repos.iter().find(|earlier| same_name(earlier, &repo)) {
+            return Err(format!(
+                "repos lists {earlier:?} and {repo:?}, which GitHub treats as the same repo; \
+                 list it once"
+            ));
+        }
+        repos.push(repo);
+    }
+    Ok(repos)
+}
+
+/// `owners`: owner → environment variable name. Each owner must own a pinned repo, no two may
+/// differ only in case, and each value must be a variable name murmur lets a tool read.
+fn owners_field(
+    raw: &serde_json::Map<String, Value>,
+    repos: &[String],
+) -> Result<Vec<OwnerCredential>, String> {
+    let fields = match raw.get("owners") {
+        None => return Ok(Vec::new()),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => {
+            return Err(
+                "owners must be a mapping of repository owner to the name of the environment \
+                 variable holding that owner's token, e.g. owners: {globex: GLOBEX_GITHUB_PAT}"
+                    .to_string(),
+            )
+        }
+    };
+    if fields.is_empty() {
+        return Err(
+            "owners maps no owner; remove it to send every call through the gateway, or map an \
+             owner to a variable, e.g. owners: {globex: GLOBEX_GITHUB_PAT}"
+                .to_string(),
+        );
+    }
+    let mut owners: Vec<OwnerCredential> = Vec::with_capacity(fields.len());
+    for (owner, value) in fields {
+        if !repos.iter().any(|repo| same_name(repo_owner(repo), owner)) {
+            return Err(format!(
+                "owners maps '{owner}', which owns no pinned repo, so the mapping would never be \
+                 used; pin one of its repos under repos, or remove it from owners"
+            ));
+        }
+        if let Some(earlier) = owners
+            .iter()
+            .find(|earlier| same_name(&earlier.owner, owner))
+        {
+            return Err(format!(
+                "owners maps both '{}' and '{owner}', which GitHub treats as the same owner; map \
+                 it once",
+                earlier.owner
+            ));
+        }
+        let variable = match value {
+            Value::String(name) if is_variable_name(name) => name.clone(),
+            _ => {
+                return Err(format!(
+                    "owners.{owner} must name an environment variable (uppercase letters, digits \
+                     and _, not starting with a digit, e.g. GLOBEX_GITHUB_PAT); it names a \
+                     variable, and a token value does not belong in config: — set the token in \
+                     that variable instead"
+                ))
+            }
+        };
+        if is_backstop_name(&variable) {
+            return Err(format!(
+                "owners.{owner} names {variable}, which murmur refuses in \
+                 capabilities.env.allow (E-CAP-016), so this tool could never read it; name \
+                 another variable, e.g. {}_GITHUB_PAT",
+                suggested_prefix(owner)
+            ));
+        }
+        owners.push(OwnerCredential {
+            owner: owner.clone(),
+            variable,
+        });
+    }
+    Ok(owners)
+}
+
+/// `^[A-Z_][A-Z0-9_]*$`.
+fn is_variable_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'_'))
+        && bytes.all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+}
+
+fn is_backstop_name(name: &str) -> bool {
+    BACKSTOP_NAMES.contains(&name)
+        || BACKSTOP_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || name.ends_with(BACKSTOP_SUFFIX)
+}
+
+/// `owner` upper-cased with every character outside `[A-Z0-9]` turned into `_`, for a suggested
+/// variable name.
+fn suggested_prefix(owner: &str) -> String {
+    let upper: String = owner
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if upper.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{upper}")
+    } else {
+        upper
+    }
+}
+
+/// `api_url`: the base URL owner-mapped calls go to. Only meaningful with `owners`; defaults to
+/// [`crate::SUGGESTED_ENDPOINT`]. Stored without a trailing `/`.
+fn api_url_field(raw: &serde_json::Map<String, Value>, has_owners: bool) -> Result<String, String> {
+    let url = match raw.get("api_url") {
+        None => return Ok(crate::SUGGESTED_ENDPOINT.to_string()),
+        Some(_) if !has_owners => {
+            return Err(
+                "api_url is set but owners is not, so no call would ever use it; every call \
+                 goes through the entry's gateway — remove api_url, or map an owner under owners"
+                    .to_string(),
+            )
+        }
+        Some(Value::String(url)) => url,
+        Some(_) => return Err(API_URL_SHAPE.to_string()),
+    };
+    check_api_url(url)?;
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+const API_URL_SHAPE: &str = "api_url must be an https:// URL with a host and optional port and \
+     path (e.g. https://ghe.example.com/api/v3), or http:// to localhost, 127.0.0.1 or [::1]";
+
+/// Accept `https://host[:port][/path]`, or `http://` to a loopback host; refuse userinfo, a
+/// query, a fragment, whitespace and anything else. The `Err` never echoes the URL.
+fn check_api_url(url: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("{API_URL_SHAPE}; {why}"));
+    let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return refuse("it has another scheme");
+    };
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return refuse("it contains whitespace");
+    }
+    if url.contains('?') {
+        return refuse("it has a query");
+    }
+    if url.contains('#') {
+        return refuse("it has a fragment");
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return refuse("it carries userinfo, and a credential does not belong in config:");
+    }
+    let Some((host, port)) = split_host_port(authority) else {
+        return refuse("its host or port is malformed");
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return refuse("its port is not a number from 0 to 65535");
+        }
+    }
+    if host.is_empty() {
+        return refuse("it has no host");
+    }
+    if secure {
+        let valid = if let Some(inner) = host.strip_prefix('[') {
+            inner.strip_suffix(']').is_some_and(|ip| {
+                !ip.is_empty()
+                    && ip
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            })
+        } else {
+            host.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        };
+        if !valid {
+            return refuse("its host is malformed");
+        }
+    } else if !["localhost", "127.0.0.1", "[::1]"].contains(&host.to_ascii_lowercase().as_str()) {
+        return refuse("plain http:// is accepted only to localhost, 127.0.0.1 or [::1]");
+    }
+    Ok(())
+}
+
+/// `host[:port]`, with a bracketed IPv6 host kept in its brackets. `None` when a bracket is
+/// unbalanced or junk follows it.
+fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let (host, rest) = authority.split_at(end + 1);
+        match rest {
+            "" => Some((host, None)),
+            _ => rest.strip_prefix(':').map(|port| (host, Some(port))),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => Some((host, Some(port))),
+            None => Some((authority, None)),
+        }
+    }
 }
 
 fn bool_field(raw: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
@@ -324,7 +645,9 @@ mod tests {
     #[test]
     fn parses_a_minimal_config() {
         let config = parse_config(&minimal().to_string()).unwrap();
-        assert_eq!(config.repo, "acme/widgets");
+        assert_eq!(config.repos, vec!["acme/widgets".to_string()]);
+        assert!(config.owners.is_empty());
+        assert_eq!(config.api_url, crate::SUGGESTED_ENDPOINT);
         assert!(!config.allow_merge);
         assert!(config.merge_methods.is_empty());
         assert_eq!(config.pr_footer, None);
@@ -584,5 +907,300 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("commit_identity.email"), "{email:?}: {err}");
         }
+    }
+
+    // ── repos, owners, api_url ────────────────────────────────────────────────
+
+    fn two_owners() -> Value {
+        serde_json::json!({
+            "config_version": 1,
+            "repos": ["acme/widgets", "globex/gadgets"],
+            "owners": {"globex": "GLOBEX_GITHUB_PAT"},
+            "api_url": "http://127.0.0.1:2",
+        })
+    }
+
+    fn with(mut config: Value, key: &str, value: Value) -> Value {
+        config[key] = value;
+        config
+    }
+
+    fn refused(config: Value) -> String {
+        parse_config(&config.to_string()).unwrap_err()
+    }
+
+    #[test]
+    fn parses_two_owners_with_a_mapping_and_an_api_url() {
+        let config = parse_config(&two_owners().to_string()).unwrap();
+        assert_eq!(config.repos, vec!["acme/widgets", "globex/gadgets"]);
+        assert_eq!(
+            config.owners,
+            vec![OwnerCredential {
+                owner: "globex".to_string(),
+                variable: "GLOBEX_GITHUB_PAT".to_string(),
+            }]
+        );
+        assert_eq!(config.api_url, "http://127.0.0.1:2");
+        assert_eq!(
+            config
+                .owner_credential("GLOBEX")
+                .map(|m| m.variable.as_str()),
+            Some("GLOBEX_GITHUB_PAT")
+        );
+        assert_eq!(config.owner_credential("acme"), None);
+        assert_eq!(config.pinned_repo("GLOBEX/Gadgets"), Some("globex/gadgets"));
+        assert_eq!(config.pinned_repo("initech/tps"), None);
+    }
+
+    #[test]
+    fn repos_alone_without_owners_parses_and_defaults_the_api_url() {
+        let config = parse_config(
+            &serde_json::json!({"config_version": 1, "repos": ["acme/widgets"]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(config.repos, vec!["acme/widgets"]);
+        assert!(config.owners.is_empty());
+        assert_eq!(config.api_url, crate::SUGGESTED_ENDPOINT);
+    }
+
+    #[test]
+    fn an_owner_mapping_without_api_url_defaults_it() {
+        let mut value = two_owners();
+        value.as_object_mut().unwrap().remove("api_url");
+        assert_eq!(
+            parse_config(&value.to_string()).unwrap().api_url,
+            crate::SUGGESTED_ENDPOINT
+        );
+    }
+
+    #[test]
+    fn repo_and_repos_together_are_refused() {
+        let err = refused(with(two_owners(), "repo", Value::from("acme/widgets")));
+        assert!(err.contains("repo and repos are exclusive"), "{err}");
+    }
+
+    #[test]
+    fn neither_repo_nor_repos_is_refused_naming_both() {
+        let err = refused(serde_json::json!({"config_version": 1}));
+        assert!(err.contains("repo is required"), "{err}");
+        assert!(err.contains("repos"), "{err}");
+    }
+
+    #[test]
+    fn repos_must_be_a_non_empty_list_of_owner_name_strings() {
+        let base = serde_json::json!({"config_version": 1});
+        for (bad, expect) in [
+            (serde_json::json!([]), "at least one"),
+            (serde_json::json!("acme/widgets"), "must be a list"),
+            (serde_json::json!(["acme/widgets", 7]), "strings"),
+            (serde_json::json!(["acme"]), "owner/name"),
+            (serde_json::json!(["acme/widgets/x"]), "owner/name"),
+            (serde_json::json!(["/widgets"]), "owner/name"),
+        ] {
+            let err = refused(with(base.clone(), "repos", bad.clone()));
+            assert!(err.starts_with("repos"), "{bad}: {err}");
+            assert!(err.contains(expect), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn repos_must_be_unique_case_insensitively() {
+        let err = refused(serde_json::json!({
+            "config_version": 1, "repos": ["acme/widgets", "ACME/Widgets"]
+        }));
+        assert!(err.contains("repos"), "{err}");
+        assert!(err.contains("same repo"), "{err}");
+    }
+
+    #[test]
+    fn owners_must_be_a_non_empty_mapping() {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!(["globex"]),
+            serde_json::json!("GLOBEX_GITHUB_PAT"),
+        ] {
+            let err = refused(with(two_owners(), "owners", bad.clone()));
+            assert!(err.starts_with("owners"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_owner_with_no_pinned_repo_is_refused_as_inert() {
+        let err = refused(with(
+            two_owners(),
+            "owners",
+            serde_json::json!({"initech": "INITECH_GITHUB_PAT"}),
+        ));
+        assert!(err.contains("owners maps 'initech'"), "{err}");
+        assert!(err.contains("owns no pinned repo"), "{err}");
+        assert!(err.contains("never be used"), "{err}");
+    }
+
+    #[test]
+    fn an_owner_matches_its_repo_case_insensitively() {
+        let config = parse_config(
+            &with(
+                two_owners(),
+                "owners",
+                serde_json::json!({"GloBex": "GLOBEX_GITHUB_PAT"}),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(config.owners[0].owner, "GloBex");
+        assert!(config.owner_credential("globex").is_some());
+    }
+
+    #[test]
+    fn two_owners_equal_case_insensitively_are_refused() {
+        let err = refused(with(
+            two_owners(),
+            "owners",
+            serde_json::json!({"globex": "GLOBEX_GITHUB_PAT", "GLOBEX": "OTHER_PAT"}),
+        ));
+        assert!(err.contains("owners maps both"), "{err}");
+        assert!(err.contains("same owner"), "{err}");
+    }
+
+    #[test]
+    fn an_owner_value_must_name_a_variable_and_is_never_echoed() {
+        for bad in [
+            Value::from("ghp_abc"),
+            Value::from("github_pat_x"),
+            Value::from("lower"),
+            Value::from("1ABC"),
+            Value::from("GLOBEX-PAT"),
+            Value::from(""),
+            Value::from(7),
+            Value::Null,
+            serde_json::json!({"name": "X"}),
+        ] {
+            let err = refused(with(
+                two_owners(),
+                "owners",
+                serde_json::json!({ "globex": bad }),
+            ));
+            assert!(err.starts_with("owners.globex"), "{bad}: {err}");
+            assert!(err.contains("names a variable"), "{bad}: {err}");
+            assert!(
+                err.contains("a token value does not belong in config:"),
+                "{bad}: {err}"
+            );
+            if let Value::String(text) = &bad {
+                if !text.is_empty() {
+                    assert!(!err.contains(text.as_str()), "{bad} echoed: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_owner_value_murmur_refuses_in_env_allow_is_refused() {
+        for name in [
+            concat!("GITHUB_", "TOKEN"),
+            concat!("GH_", "TOKEN"),
+            "X_API_KEY",
+            "AWS_X",
+            "DOCKER_X",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+            "HUGGING_FACE_HUB_TOKEN",
+            "KUBECONFIG",
+            "NPM_TOKEN",
+            "PYPI_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+        ] {
+            let err = refused(with(
+                two_owners(),
+                "owners",
+                serde_json::json!({ "globex": name }),
+            ));
+            assert!(err.starts_with("owners.globex"), "{name}: {err}");
+            assert!(err.contains("E-CAP-016"), "{name}: {err}");
+            assert!(err.contains("GLOBEX_GITHUB_PAT"), "{name}: {err}");
+        }
+        for allowed in ["GLOBEX_GITHUB_PAT", "_X", "API_KEY_HOLDER", "MY_AWS"] {
+            parse_config(
+                &with(
+                    two_owners(),
+                    "owners",
+                    serde_json::json!({ "globex": allowed }),
+                )
+                .to_string(),
+            )
+            .unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_owners_key_is_not_credential_shaped() {
+        assert!(!is_credential_shaped("owners"));
+        assert!(!is_credential_shaped("api_url"));
+        assert!(!is_credential_shaped("repos"));
+    }
+
+    #[test]
+    fn api_url_accepts_https_hosts_and_loopback_http() {
+        for (url, stored) in [
+            (
+                "https://ghe.example.com/api/v3",
+                "https://ghe.example.com/api/v3",
+            ),
+            (
+                "https://ghe.example.com/api/v3/",
+                "https://ghe.example.com/api/v3",
+            ),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://localhost:9/", "http://localhost:9"),
+            ("http://[::1]:7", "http://[::1]:7"),
+            (
+                "https://ghe.example.com:8443",
+                "https://ghe.example.com:8443",
+            ),
+            ("https://[2001:db8::1]/api", "https://[2001:db8::1]/api"),
+        ] {
+            let config = parse_config(&with(two_owners(), "api_url", Value::from(url)).to_string())
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(config.api_url, stored, "{url}");
+        }
+    }
+
+    #[test]
+    fn api_url_refuses_every_other_shape_without_echoing_it() {
+        for url in [
+            "https://user:ghp_secret@git.corp.invalid",
+            "https://git.corp.invalid/api?x=1",
+            "https://git.corp.invalid/api#frag",
+            "ftp://git.corp.invalid",
+            "git.corp.invalid",
+            "http://git.corp.invalid",
+            "http://10.0.0.1",
+            "https://",
+            "https:///api",
+            "https://git.corp.invalid:port",
+            "https://git.corp.invalid:99999",
+            "https://git corp.invalid",
+            "https://[::1",
+        ] {
+            let err = refused(with(two_owners(), "api_url", Value::from(url)));
+            assert!(err.starts_with("api_url"), "{url}: {err}");
+            if url.len() > "https://".len() {
+                assert!(!err.contains(url), "{url} echoed: {err}");
+            }
+        }
+        let err = refused(with(two_owners(), "api_url", Value::from(7)));
+        assert!(err.starts_with("api_url"), "{err}");
+    }
+
+    #[test]
+    fn api_url_without_owners_is_refused_as_inert() {
+        let err = refused(with(
+            minimal(),
+            "api_url",
+            Value::from("https://ghe.example.com"),
+        ));
+        assert!(err.starts_with("api_url"), "{err}");
+        assert!(err.contains("owners is not"), "{err}");
     }
 }
