@@ -12,31 +12,35 @@ pub const DIFF_MAX_LINES: usize = 40;
 
 /// Refs for one document: a DOM backend node id keeps its ref across snapshots, and a new node
 /// takes the next number. A new document starts again at `e1`.
+///
+/// A document is named by its main frame's loader id, never by the AX root's backend node id: a
+/// root can come without one, and two documents that both lack it would read as the same
+/// document, so a new page would keep the old page's refs and be reported as a diff of it.
 #[derive(Debug, Default)]
 pub struct Refs {
     by_backend: HashMap<i64, u32>,
     by_ref: HashMap<u32, i64>,
     next: u32,
-    document: Option<i64>,
+    document: Option<String>,
 }
 
 impl Refs {
     /// Start over when `document` is not the one the refs were given out for. True when it was
     /// a new document.
-    pub fn enter_document(&mut self, document: Option<i64>) -> bool {
+    pub fn enter_document(&mut self, document: Option<String>) -> bool {
         if document == self.document && self.next > 0 {
             return false;
         }
-        let new = self.document.is_some() || self.next > 0;
+        let new = self.document.is_some() || self.next > 0 || document.is_some();
         *self = Self {
             document,
             ..Self::default()
         };
-        new || document.is_some()
+        new
     }
 
-    pub fn document(&self) -> Option<i64> {
-        self.document
+    pub fn document(&self) -> Option<&str> {
+        self.document.as_deref()
     }
 
     fn assign(&mut self, backend: i64) -> u32 {
@@ -56,20 +60,20 @@ impl Refs {
 
     /// The refs as `state.json` keeps them: `eN` → backend node id, the last number given, and
     /// the document they belong to.
-    pub fn save(&self) -> (std::collections::BTreeMap<String, i64>, u32, Option<i64>) {
+    pub fn save(&self) -> (std::collections::BTreeMap<String, i64>, u32, Option<String>) {
         let map = self
             .by_ref
             .iter()
             .map(|(r, b)| (format!("e{r}"), *b))
             .collect();
-        (map, self.next, self.document)
+        (map, self.next, self.document.clone())
     }
 
     /// The refs [`Refs::save`] gave; an entry that is not `eN` is dropped.
     pub fn restore(
         map: &std::collections::BTreeMap<String, i64>,
         next: u32,
-        document: Option<i64>,
+        document: Option<String>,
     ) -> Self {
         let mut refs = Self {
             document,
@@ -186,14 +190,6 @@ impl AxTree {
             );
         }
         Self { nodes, root }
-    }
-
-    /// The document node's backend id, which changes exactly when a new document loads.
-    pub fn document(&self) -> Option<i64> {
-        self.root
-            .as_ref()
-            .and_then(|r| self.nodes.get(r))
-            .and_then(|n| n.backend)
     }
 
     /// The AX node whose DOM backend id is `backend`.
@@ -360,7 +356,7 @@ mod tests {
     fn renders_folds_and_gives_refs() {
         let t = AxTree::parse(&tree());
         let mut refs = Refs::default();
-        assert!(refs.enter_document(t.document()));
+        assert!(refs.enter_document(Some("L1".into())));
         let lines = t.render(&mut refs, None).unwrap();
         assert_eq!(
             lines,
@@ -371,21 +367,21 @@ mod tests {
             ]
         );
         // Same document: refs stay; a subtree renders on its own.
-        assert!(!refs.enter_document(t.document()));
+        assert!(!refs.enter_document(Some("L1".into())));
         assert_eq!(
             t.render(&mut refs, Some(5)).unwrap(),
             vec!["- button \"Go\" [focused] [ref=e2]"]
         );
         assert_eq!(refs.backend(2), Some(5));
         // A new document restarts at e1.
-        assert!(refs.enter_document(Some(99)));
+        assert!(refs.enter_document(Some("L2".into())));
         assert_eq!(refs.backend(2), None);
     }
 
     #[test]
     fn refs_survive_a_save_and_restore() {
         let mut refs = Refs::default();
-        refs.enter_document(Some(9));
+        refs.enter_document(Some("L9".into()));
         refs.assign(100);
         refs.assign(200);
         let (map, next, doc) = refs.save();
@@ -393,10 +389,10 @@ mod tests {
         let mut back = Refs::restore(&map, next, doc);
         assert_eq!(
             (back.backend(1), back.backend(2), back.document()),
-            (Some(100), Some(200), Some(9))
+            (Some(100), Some(200), Some("L9"))
         );
         assert!(
-            !back.enter_document(Some(9)),
+            !back.enter_document(Some("L9".into())),
             "the same document keeps its refs"
         );
         assert_eq!(back.assign(200), 2);

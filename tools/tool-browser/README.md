@@ -11,7 +11,7 @@ and it runs until `close` or the session's end, when murmur kills it with its pr
 Nothing runs at capsule launch.
 
 ```bash
-mur install -g murmur/tool-browser@0.6.0
+mur install -g murmur/tool-browser@0.7.0
 ```
 
 `mur install` also fetches the pinned `chrome-headless-shell` for `chromium`, about 128 MB, once
@@ -236,7 +236,7 @@ instead`. `chrome-headless-shell` has no ProcessSingleton, so it is the browser 
 ```yaml
 artifacts:
   - name: murmur/tool-browser
-    version: 0.6.0
+    version: 0.7.0
     runtime: tool
 capabilities:
   containment: sealed  # or scoped

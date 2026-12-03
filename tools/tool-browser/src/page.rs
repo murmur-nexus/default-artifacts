@@ -42,7 +42,8 @@ struct Snap {
     lines: Vec<String>,
     url: String,
     title: String,
-    document: Option<i64>,
+    /// The main frame's loader id; see [`Page::loader_id`].
+    document: Option<String>,
 }
 
 pub struct Page<'a> {
@@ -77,12 +78,12 @@ impl<'a> Page<'a> {
         Self {
             cdp,
             target_id,
-            refs: Refs::restore(&doc.refs, doc.next_ref, doc.root),
+            refs: Refs::restore(&doc.refs, doc.next_ref, doc.loader.clone()),
             last: doc.last.as_ref().map(|l| Snap {
                 lines: l.lines.clone(),
                 url: l.url.clone(),
                 title: l.title.clone(),
-                document: l.document,
+                document: l.loader.clone(),
             }),
             work: work.to_path_buf(),
             workdir_abs,
@@ -94,19 +95,19 @@ impl<'a> Page<'a> {
 
     /// The document state to save, and the dialogs not yet reported.
     pub fn saved(&mut self) -> (DocumentState, Vec<String>) {
-        let (refs, next_ref, root) = self.refs.save();
+        let (refs, next_ref, loader) = self.refs.save();
         let mut dialogs = std::mem::take(&mut self.pending_dialogs);
         dialogs.append(&mut self.cdp.ev.dialogs);
         (
             DocumentState {
-                root,
+                loader,
                 refs,
                 next_ref,
                 last: self.last.as_ref().map(|l| SavedSnapshot {
                     lines: l.lines.clone(),
                     url: l.url.clone(),
                     title: l.title.clone(),
-                    document: l.document,
+                    loader: l.document.clone(),
                 }),
             },
             dialogs,
@@ -204,10 +205,22 @@ impl<'a> Page<'a> {
         (s("title"), s("url"))
     }
 
+    /// The main frame's loader id, which Chrome gives every document its own: what tells one
+    /// document from the next. `None` when Chrome does not answer.
+    fn loader_id(&mut self) -> Option<String> {
+        self.cdp
+            .page("Page.getFrameTree", json!({}))
+            .ok()?
+            .pointer("/frameTree/frame/loaderId")?
+            .as_str()
+            .map(str::to_string)
+    }
+
     /// The whole page, rendered, with refs given out; becomes the comparison base.
     fn full_snapshot(&mut self) -> Result<(String, Snap), String> {
         let tree = AxTree::parse(&self.cdp.page("Accessibility.getFullAXTree", json!({}))?);
-        self.refs.enter_document(tree.document());
+        let document = self.loader_id();
+        self.refs.enter_document(document.clone());
         let lines = tree.render(&mut self.refs, None).unwrap_or_default();
         let (title, url) = self.title_and_url();
         let text = snapshot::assemble(&snapshot::page_line(&title, &url), &lines);
@@ -217,7 +230,7 @@ impl<'a> Page<'a> {
                 lines,
                 url,
                 title,
-                document: tree.document(),
+                document,
             },
         ))
     }
@@ -230,7 +243,7 @@ impl<'a> Page<'a> {
         };
         let backend = self.resolve(r)?;
         let tree = AxTree::parse(&self.cdp.page("Accessibility.getFullAXTree", json!({}))?);
-        if tree.document() != self.refs.document() {
+        if self.loader_id().as_deref() != self.refs.document() {
             return Err(unknown_ref(r));
         }
         let lines = tree

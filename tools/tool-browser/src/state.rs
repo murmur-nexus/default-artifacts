@@ -40,14 +40,17 @@ pub struct SavedSnapshot {
     pub lines: Vec<String>,
     pub url: String,
     pub title: String,
-    pub document: Option<i64>,
+    /// The main frame's loader id of the document the snapshot is of.
+    #[serde(default)]
+    pub loader: Option<String>,
 }
 
 /// The current document as the tool last saw it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentState {
-    /// The root's DOM backend node id the refs were given out for.
-    pub root: Option<i64>,
+    /// The main frame's loader id of the document the refs were given out for.
+    #[serde(default)]
+    pub loader: Option<String>,
     /// `eN` → DOM backend node id.
     pub refs: BTreeMap<String, i64>,
     pub next_ref: u32,
@@ -319,7 +322,7 @@ pub mod tests {
             lines: vec!["- button \"Go\" [ref=e1]".into()],
             url: "about:blank".into(),
             title: String::new(),
-            document: Some(7),
+            loader: Some("L7".into()),
         });
         state.log.console.push("[error] x");
         assert!(state.log.take_fingerprint("console|1|0|x".into()));
