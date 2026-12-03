@@ -1840,14 +1840,30 @@ fn pr_create_refusal_never_echoes_the_request() {
             .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
             .map(|(_, value)| value.clone()),
     );
+    // Since 0.12.0 the refusal carries `data.request`, whose `body` is the request body sent
+    // (so it holds the two markers) and which never holds a header. Everything else in the
+    // result still echoes nothing of the request.
+    let mut without_record = data(&response);
+    let record = without_record
+        .as_object_mut()
+        .unwrap()
+        .remove("request")
+        .unwrap();
+    assert_eq!(record["body"], json!(sent));
     for needle in &needles {
         assert!(
             !response.summary.contains(needle.as_str()),
             "summary holds {needle:?}"
         );
         assert!(
-            !response.data.contains(needle.as_str()),
-            "data holds {needle:?}"
+            !without_record.to_string().contains(needle.as_str()),
+            "data outside request holds {needle:?}"
+        );
+    }
+    for needle in &needles[2..] {
+        assert!(
+            !record.to_string().contains(needle.as_str()),
+            "the request record holds the header value {needle:?}"
         );
     }
     assert!(
