@@ -31,7 +31,7 @@ level 8, built from murmur `d95c68b4` (#423) on. An older `mur`, such as v0.11.0
 installs the zip, then refuses the capsule at launch:
 
 ```text
-error[E-WIT-LEVEL-001]: artifact 'local/tool-browser@0.6.0' does not fit WIT level 6, the level this mur serves: it imports murmur:process/process@0.2.0, and level 6 has murmur:process@0.1.0
+error[E-WIT-LEVEL-001]: artifact 'local/tool-browser@0.7.0' does not fit WIT level 6, the level this mur serves: it imports murmur:process/process@0.2.0, and level 6 has murmur:process@0.1.0
 ```
 
 What Chrome needs from the host, and the pinned download, are declared in the tool's own
